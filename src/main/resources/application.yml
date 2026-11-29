@@ -1,0 +1,16 @@
+# 单机 Redis 也可以跑。键名带 hash tag，同一桩的键会落在 Cluster 的同一个槽。
+# 建议 maxmemory-policy 使用 noeviction，避免只淘汰掉预约正文而留下索引。
+redis:
+  host: localhost
+  port: 6379
+  database: 0
+  password:
+  timeout-ms: 2000
+  pool:
+    max-total: 32
+    max-wait-ms: 2000
+
+reservation:
+  max-duration-ms: 86400000
+  max-lead-ms: 2592000000
+  clock-skew-ms: 60000
