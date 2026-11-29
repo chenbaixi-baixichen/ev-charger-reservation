@@ -1,8 +1,8 @@
 package com.evcharger.reservation.redis;
 
 /**
- * 同一充电桩的键使用同一个 hash tag {@code {pileId}}，可以落在 Redis Cluster 的同一个槽。
- * 花括号是键名的一部分，不是文档占位符。
+ * Keys for one charger share the hash tag {@code {pileId}}, so they can land in the same Redis Cluster slot.
+ * The braces are part of the key name. They are not documentation placeholders.
  */
 public final class RedisKeys {
 

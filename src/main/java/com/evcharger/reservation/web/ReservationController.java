@@ -64,7 +64,7 @@ public class ReservationController {
 
   private static long[] requireRange(TimeRangeRequest request) {
     if (request == null || request.start() == null || request.end() == null) {
-      throw new BadRequestException("start 和 end 不能为空");
+      throw new BadRequestException("start and end must not be null");
     }
     return new long[] {request.start(), request.end()};
   }

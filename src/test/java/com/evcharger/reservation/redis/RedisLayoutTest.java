@@ -31,9 +31,9 @@ class RedisLayoutTest {
     int write = callAt(script, "HSET");
     int secondRange = script.indexOf("redis.call('ZRANGEBYSCORE'", step2 + 1);
 
-    assertTrue(script.indexOf("未知脚本模式") > 0);
-    assertTrue(script.indexOf("未知脚本模式") < step1);
-    assertTrue(replay > 0 && replay < step1, "相同的幂等请求要在三步判定之前返回已有预约");
+    assertTrue(script.indexOf("unknown script mode") > 0);
+    assertTrue(script.indexOf("unknown script mode") < step1);
+    assertTrue(replay > 0 && replay < step1, "an identical idempotent request must return the existing reservation before the three-step check");
     assertTrue(step1 < compareLeft && compareLeft < step2);
     assertTrue(step2 < compareRight && compareRight < step3);
     assertTrue(secondRange > step2 && secondRange < write);
@@ -109,14 +109,14 @@ class RedisLayoutTest {
         continue;
       }
       for (String token : banned) {
-        assertFalse(trimmed.contains(token), "注释里不要写命令名，避免字符串查找命中注释: " + token);
+        assertFalse(trimmed.contains(token), "comments must not contain command names, so a string search does not hit a comment: " + token);
       }
     }
   }
 
   private static int callAt(String script, String command) {
     int at = script.indexOf("redis.call('" + command + "'");
-    assertTrue(at >= 0, "缺少调用 " + command);
+    assertTrue(at >= 0, "missing call " + command);
     return at;
   }
 

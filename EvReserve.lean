@@ -1,16 +1,16 @@
 /-
-充电桩单桩预约的冲突判定。
+Conflict check for reservations on a single charger.
 
-闭区间用整数端点表示，预约一律正时长（s < e）。
-请求也是闭区间 [qs, qe]，且 qs < qe。
-冲突谓词是两端严格交错：I.s < qe 且 qs < I.e。
-只共享一个端点不算冲突。
+Closed intervals use integer endpoints. Every reservation has positive duration (s < e).
+The request is also a closed interval [qs, qe], with qs < qe.
+The conflict predicate is the strict cross: I.s < qe and qs < I.e.
+Sharing only one endpoint is not a conflict.
 
-修正后的算法有三条：
-1. s ≤ qs 中开始最晚的 L，若 qs < L.e 则拒绝；
-2. e ≥ qe 中结束最早的 R，若 R.s < qe 则拒绝；
-3. s > qs 中开始最早的 M，若 M.e < qe 则拒绝。
-第三条补上「请求把已有预约整段包住」。
+The corrected algorithm has three clauses:
+1. Latest start L among s ≤ qs; reject when qs < L.e.
+2. Earliest end R among e ≥ qe; reject when R.s < qe.
+3. Earliest start M among s > qs; reject when M.e < qe.
+The third clause catches a request that contains an existing reservation entirely.
 -/
 
 namespace EvReserve
@@ -40,12 +40,12 @@ def IsMinEnd (xs : List Slot) (qe : Int) (R : Slot) : Prop :=
 def IsMinStartAfter (xs : List Slot) (qs : Int) (M : Slot) : Prop :=
   M ∈ xs ∧ qs < M.s ∧ ∀ J, J ∈ xs → qs < J.s → M.s ≤ J.s
 
-/-- 原来的两步。漏掉 qs < s 且 e < qe。 -/
+/-- The original two steps. They miss qs < s and e < qe. -/
 def OldRejects (xs : List Slot) (qs qe : Int) : Prop :=
   (∃ L, IsMaxStart xs qs L ∧ qs < L.e) ∨
   (∃ R, IsMinEnd xs qe R ∧ R.s < qe)
 
-/-- 补上第三条之后的拒绝条件。 -/
+/-- Rejection condition after the third clause is added. -/
 def Rejects (xs : List Slot) (qs qe : Int) : Prop :=
   (∃ L, IsMaxStart xs qs L ∧ qs < L.e) ∨
   (∃ R, IsMinEnd xs qe R ∧ R.s < qe) ∨
@@ -54,7 +54,7 @@ def Rejects (xs : List Slot) (qs qe : Int) : Prop :=
 def SomeOverlap (xs : List Slot) (qs qe : Int) : Prop :=
   ∃ I, I ∈ xs ∧ QueryOverlap I qs qe
 
-/- 极值存在：对列表长度归纳。权重取 s、-e、-s，分别对应三条查找。 -/
+/- An extreme value exists, by induction on the list length. Weights s, -e, and -s match the three lookups. -/
 
 theorem exists_list_max (k : Slot → Int) :
     ∀ xs, xs ≠ [] → ∃ L, L ∈ xs ∧ ∀ J, J ∈ xs → k J ≤ k L := by
@@ -258,8 +258,8 @@ theorem start_injective
     · exact False.elim <| by omega
 
 /--
-三条判定成立当且仅当存在冲突预约。
-可靠性不依赖两两不冲突；完备性用两两不冲突把冲突预约推到对应的那一个极值上。
+The three checks hold if and only if some reservation conflicts.
+Soundness does not use pairwise disjointness. Completeness uses it to push a conflicting reservation onto the matching extreme.
 -/
 theorem rejects_iff_overlap
     {xs : List Slot} {qs qe : Int}
@@ -321,7 +321,7 @@ theorem rejects_iff_overlap
             · omega
         exact Or.inr <| Or.inr ⟨M, ⟨⟨hMmem, hMs, hMmin⟩, hMe⟩⟩
 
-/- 具体时刻用从 0:00 起的分钟数。10:00 = 600，10:30 = 630，11:30 = 690，12:00 = 720。 -/
+/- Concrete times are minutes from 0:00. 10:00 = 600, 10:30 = 630, 11:30 = 690, 12:00 = 720. -/
 
 def containedSlot : Slot := { s := 630, e := 690 }
 

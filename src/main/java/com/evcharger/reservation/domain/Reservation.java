@@ -1,4 +1,4 @@
 package com.evcharger.reservation.domain;
 
-/** 一条预约。start、end 是毫秒时间戳，且 start 小于 end。owner 是调用方标识。 */
+/** One reservation. start and end are millisecond timestamps, and start is less than end. owner identifies the caller. */
 public record Reservation(String id, String pileId, long start, long end, String owner) {}

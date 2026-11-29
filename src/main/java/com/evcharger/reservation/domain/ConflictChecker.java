@@ -4,18 +4,19 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * 线上三步判定的参照实现，比较方向和 {@code check_and_reserve.lua} 一致。
- * 已有预约需为正时长且两两不冲突。它不在请求路径上，用来和脚本规则对照。
+ * In-memory reference for the three-step check. The comparisons match {@code check_and_reserve.lua}.
+ * Stored reservations must have positive duration and must not overlap one another.
+ * This class is not on the request path. It is a reference for the script rules.
  */
 public final class ConflictChecker {
 
   private ConflictChecker() {}
 
-  /** @return 可以预约时为 true。{@code qs >= qe} 时抛出 IllegalArgumentException。 */
+  /** @return true when the slot can be reserved. Throws IllegalArgumentException when {@code qs >= qe}. */
   public static boolean available(List<Interval> existing, long qs, long qe) {
     Objects.requireNonNull(existing, "existing");
     if (qs >= qe) {
-      throw new IllegalArgumentException("start 必须小于 end");
+      throw new IllegalArgumentException("start must be less than end");
     }
     if (leftConflicts(existing, qs)) {
       return false;
@@ -26,7 +27,7 @@ public final class ConflictChecker {
     return !containedConflicts(existing, qs, qe);
   }
 
-  /** 朴素对照：有任意一段满足 {@code start < qe && qs < end} 则不可预约。 */
+  /** Direct comparison: unavailable when any interval satisfies {@code start < qe && qs < end}. */
   public static boolean overlapsAny(List<Interval> existing, long qs, long qe) {
     for (Interval interval : existing) {
       if (interval.start() < qe && qs < interval.end()) {
@@ -36,7 +37,7 @@ public final class ConflictChecker {
     return false;
   }
 
-  // 第 1 步：s <= qs 中开始最晚的 L，若 L.end > qs 则冲突。
+  // Step 1: latest start L among s <= qs. Conflict when L.end > qs.
   private static boolean leftConflicts(List<Interval> existing, long qs) {
     Interval chosen = null;
     for (Interval interval : existing) {
@@ -47,7 +48,7 @@ public final class ConflictChecker {
     return chosen != null && chosen.end() > qs;
   }
 
-  // 第 2 步：e >= qe 中结束最早的 R，若 R.start < qe 则冲突。
+  // Step 2: earliest end R among e >= qe. Conflict when R.start < qe.
   private static boolean rightConflicts(List<Interval> existing, long qe) {
     Interval chosen = null;
     for (Interval interval : existing) {
@@ -58,7 +59,7 @@ public final class ConflictChecker {
     return chosen != null && chosen.start() < qe;
   }
 
-  // 第 3 步：s > qs 中开始最早的 M，若 M.end < qe 则冲突。抓住被请求整段包住的预约。
+  // Step 3: earliest start M among s > qs. Conflict when M.end < qe. This catches a reservation contained in the request.
   private static boolean containedConflicts(List<Interval> existing, long qs, long qe) {
     Interval chosen = null;
     for (Interval interval : existing) {

@@ -1,126 +1,126 @@
-# 充电桩预约：数据怎么放，接口怎么调
+# EV charger reservation: how the data is stored, and how to call the API
 
-这份说明和当前代码一致。冲突判定是三步。结束时间单独放在 `byEnd` 里，开始时间放在 `byStart` 里。第一次打开仓库，先看根目录的 [README.md](../README.md)；这里把键、脚本和接口写全。
+This note matches the current code. Conflict detection is three steps. End times live in `byEnd`, and start times live in `byStart`. On a first look at the repository, read [algorithm.md](../algorithm.md) in the root. This file spells out the keys, the scripts, and the API.
 
-时间是毫秒时间戳（Java `long`，从 1970-01-01 00:00:00 UTC 起算）。Redis 有序集合的分数是双精度浮点。小于 2^53−1 的整数可以精确表示，接口只接受这个范围内的时间戳。
+Times are millisecond timestamps (Java `long`, counted from 1970-01-01 00:00:00 UTC). A Redis sorted-set score is a double. Integers below 2^53−1 are exact, and the API accepts only timestamps in that range.
 
-## 怎样算冲突
+## How a conflict is decided
 
-已有预约是 `[s, e]`，请求是 `[qs, qe]`。两段冲突，当且仅当：
+An existing reservation is `[s, e]` and the request is `[qs, qe]`. The two intervals conflict if and only if:
 
 ```text
-s < qe 并且 qs < e
+s < qe and qs < e
 ```
 
-只共享一个端点可以预约。`e == qs` 或 `s == qe` 时，上面两个严格不等号不会同时成立。每段已经保存的预约都满足 `start < end`。请求如果 `qs >= qe`，HTTP 返回 400，不把它当成「可以预约」或「不能预约」。
+Sharing only one endpoint can be reserved. When `e == qs` or `s == qe`, the two strict inequalities do not both hold. Every stored reservation satisfies `start < end`. If the request has `qs >= qe`, HTTP returns 400. That request is neither "can be reserved" nor "cannot be reserved".
 
-同一根桩上已经保存的预约两两不重叠：任意两段 `A`、`B` 满足 `A.end <= B.start` 或 `B.end <= A.start`。新增脚本在写入之前做完判定，Redis 又把整段脚本一次执行完，所以正常路径上不会出现两段重叠。
+Reservations already stored on the same pile do not overlap one another: any two intervals `A` and `B` satisfy `A.end <= B.start` or `B.end <= A.start`. The create script finishes the check before it writes, and Redis runs the whole script in one go, so the normal path does not store two overlapping intervals.
 
-## 三步判定
+## The three-step check
 
-在这一根桩已有的预约里做三次邻居查找。任一步成立就拒绝。三次都不成立才可以预约。
+Three neighbor lookups run over the reservations already stored on this pile. Any one step rejects the request. The slot can be reserved only when all three fail to reject.
 
-1. 在 `s <= qs` 里取开始最晚的 `L`。若 `L` 存在且 `L.end > qs`，拒绝。
-2. 在 `e >= qe` 里取结束最早的 `R`。若 `R` 存在且 `R.start < qe`，拒绝。
-3. 在 `s > qs` 里取开始最早的 `M`。若 `M` 存在且 `M.end < qe`，拒绝。第 3 步专门抓「请求把已有预约整段包住」：这种预约的开始时间大于 `qs`，进不了第 1 步；结束时间小于 `qe`，进不了第 2 步。
+1. Take the latest start `L` among `s <= qs`. If `L` exists and `L.end > qs`, reject.
+2. Take the earliest end `R` among `e >= qe`. If `R` exists and `R.start < qe`, reject.
+3. Take the earliest start `M` among `s > qs`. If `M` exists and `M.end < qe`, reject. Step 3 catches a request that contains an existing reservation entirely: that reservation starts after `qs`, so it is not a step-1 candidate, and it ends before `qe`, so it is not a step-2 candidate.
 
-三次查找都是有序集合上取 1 个成员，再读正文里的另一端。桩号为 `P1` 时，命令是：
+Each lookup takes one member from a sorted set, then reads the other endpoint from the body. For pile `P1` the commands are:
 
-| 步骤 | 命令 | 读到编号之后 |
+| Step | Command | After the id is read |
 | --- | --- | --- |
-| 1 | `ZREVRANGEBYSCORE ev:pile:{P1}:byStart qs -inf LIMIT 0 1` | 读正文里的结束时间，比较是否 `> qs` |
-| 2 | `ZRANGEBYSCORE ev:pile:{P1}:byEnd qe +inf LIMIT 0 1` | 读正文里的开始时间，比较是否 `< qe` |
-| 3 | `ZRANGEBYSCORE ev:pile:{P1}:byStart (qs +inf LIMIT 0 1` | 读正文里的结束时间，比较是否 `< qe` |
+| 1 | `ZREVRANGEBYSCORE ev:pile:{P1}:byStart qs -inf LIMIT 0 1` | Read the end from the body and compare it with `> qs` |
+| 2 | `ZRANGEBYSCORE ev:pile:{P1}:byEnd qe +inf LIMIT 0 1` | Read the start from the body and compare it with `< qe` |
+| 3 | `ZRANGEBYSCORE ev:pile:{P1}:byStart (qs +inf LIMIT 0 1` | Read the end from the body and compare it with `< qe` |
 
-第 1 步的上限 `qs` 是闭的，取不超过 `qs` 的最大开始时间。第 2 步的下限 `qe` 是闭的，取不小于 `qe` 的最小结束时间。第 3 步的 `(qs` 是开区间，不含开始时间正好等于 `qs` 的那条。
+The upper bound `qs` in step 1 is closed: it takes the greatest start that does not exceed `qs`. The lower bound `qe` in step 2 is closed: it takes the least end that is not below `qe`. The `(qs` in step 3 is an open bound: it excludes a reservation whose start is exactly `qs`.
 
-传给范围查询的是请求里的原始数字字符串，避免把很大的整数先转成浮点再转回字符串。比较大小时才把正文里的数字转成数值。正文缺失，或者开始、结束不是整数，脚本用 `redis.error_reply` 报错，不会把这一步当成「没有邻居」继续往下看。悬挂的成员占着「最近的一个」位置时，真正的邻居不会被静默跳过。
+The range query receives the original decimal string from the request, so a large integer is not converted to floating point and back to a string. Numbers in the body are converted to numeric values only when they are compared. If the body is missing, or the start or end is not an integer, the script calls `redis.error_reply`. It does not treat that step as "no neighbor" and continue. A dangling member occupies the "nearest one" slot, so the real neighbor is not skipped in silence.
 
-请求是 10:00–12:00 时：
+For a request of 10:00–12:00:
 
-| 已有预约 | 结果 | 原因 |
+| Existing reservation | Result | Reason |
 | --- | --- | --- |
-| 09:00–10:30 | 不能约 | 第 1 步，左侧伸进 |
-| 09:00–13:00 | 不能约 | 第 1 步，整段盖住请求 |
-| 10:30–12:00 | 不能约 | 第 2 步，右端对齐 |
-| 10:30–13:00 | 不能约 | 第 2 步，右端探出 |
-| 10:30–11:30 | 不能约 | 第 3 步，被请求包住 |
-| 08:00–10:00 | 能约 | 只在 10:00 相接 |
-| 12:00–13:00 | 能约 | 只在 12:00 相接 |
-| 13:00–14:00 | 能约 | 完全在请求右侧 |
-| 空桩 | 能约 | 三次查找都没有邻居 |
+| 09:00–10:30 | unavailable | Step 1, intrudes from the left |
+| 09:00–13:00 | unavailable | Step 1, covers the whole request |
+| 10:30–12:00 | unavailable | Step 2, right end aligned |
+| 10:30–13:00 | unavailable | Step 2, right end overhangs |
+| 10:30–11:30 | unavailable | Step 3, contained by the request |
+| 08:00–10:00 | available | Touches only at 10:00 |
+| 12:00–13:00 | available | Touches only at 12:00 |
+| 13:00–14:00 | available | Entirely to the right of the request |
+| empty pile | available | All three lookups find no neighbor |
 
-纯 Java 的同一套三步在 `ConflictChecker`，比较方向和脚本一致，不访问 Redis。机器可检查的证明在项目根目录 `EvReserve.lean`，主定理是 `rejects_iff_overlap`，仍然是这三步。文字证明在 `docs/correctness.md`。
+The same three steps in pure Java are `ConflictChecker`. The comparison directions match the script, and that class does not touch Redis. The machine-checked proof is `EvReserve.lean` in the project root. The main theorem is `rejects_iff_overlap`, and it is still these three steps. The written proof is `docs/correctness.md`.
 
-## Redis 里的键
+## Keys in Redis
 
-花括号是键名的一部分，不是文档里的占位符。同一根桩的键因此落在同一个槽，脚本要访问的键都放进 `KEYS`。桩 `P1`、预约编号 `6f1c` 对应：
+The braces are part of the key name. They are not placeholders in this document. Keys for one pile therefore land in the same slot, and every key a script touches is passed in `KEYS`. Pile `P1` and reservation id `6f1c` correspond to:
 
 - `ev:pile:{P1}:byStart`
 - `ev:pile:{P1}:byEnd`
 - `ev:pile:{P1}:bookings`
 - `ev:pile:{P1}:idem`
 
-| 键 | 类型 | 内容 |
+| Key | Type | Contents |
 | --- | --- | --- |
-| `ev:pile:{桩号}:byStart` | 有序集合 | score = 开始毫秒，member = 预约 id |
-| `ev:pile:{桩号}:byEnd` | 有序集合 | score = 结束毫秒，member = 同一个预约 id |
-| `ev:pile:{桩号}:bookings` | 哈希 | field = 预约 id，value = `开始毫秒\|结束毫秒\|owner` |
-| `ev:pile:{桩号}:idem` | 哈希 | field = 幂等键，value = 预约 id |
+| `ev:pile:{pileId}:byStart` | sorted set | score = start milliseconds, member = reservation id |
+| `ev:pile:{pileId}:byEnd` | sorted set | score = end milliseconds, member = the same reservation id |
+| `ev:pile:{pileId}:bookings` | hash | field = reservation id, value = `startMillis\|endMillis\|owner` |
+| `ev:pile:{pileId}:idem` | hash | field = idempotency key, value = reservation id |
 
-桩号在键名里。正文不再拆成一把一把 `ev:res:预约id`，这样脚本不用在运行中拼出未声明的键。返回给客户端的开始、结束以 `bookings` 里的字符串为准；有序集合的分数只负责排序和找邻居。`owner` 是调用方标识，删除时要核对。
+The pile id is in the key name. Bodies are no longer split into separate `ev:res:{reservationId}` keys, so a script does not build an undeclared key at runtime. The start and end returned to the client come from the strings in `bookings`. Sorted-set scores are only for ordering and neighbor lookup. `owner` identifies the caller and is checked on delete.
 
-`idem` 不参与三步比较。它用来识别同一次新增尝试。
+`idem` does not take part in the three-step comparison. It recognizes one create attempt.
 
-建议 Redis 使用 `noeviction`。正文被单独淘汰、有序集合里还留着成员时，判定会报错，不会放行。
+Use Redis `noeviction`. If a body is evicted on its own while a sorted set still holds the member, the check reports an error and does not allow the slot.
 
-## 脚本
+## Scripts
 
-三个脚本都在 `src/main/resources/lua/`。Java 用 `EVALSHA` 调用。Redis 返回 `NOSCRIPT` 时，服务重新 `SCRIPT LOAD` 再执行一次。未知的模式字符串不会被当成 `check`，脚本直接 `error_reply`。
+All three scripts are under `src/main/resources/lua/`. Java calls them with `EVALSHA`. When Redis returns `NOSCRIPT`, the service runs `SCRIPT LOAD` again and executes once more. An unknown mode string is not treated as `check`. The script calls `error_reply` directly.
 
-### 判定和新增：`check_and_reserve.lua`
+### Check and create: `check_and_reserve.lua`
 
-`KEYS` 的顺序固定为 `byStart`、`byEnd`、`bookings`、`idem`。
+`KEYS` is fixed as `byStart`, `byEnd`, `bookings`, `idem`.
 
-- `ARGV[1]` 开始毫秒，`ARGV[2]` 结束毫秒，`ARGV[3]` 是 `check` 或 `reserve`
-- `ARGV[4]` 预约 id，`ARGV[5]` owner，`ARGV[7]` 幂等键，仅 `reserve`
-- `ARGV[6]` 当前时间毫秒，用来清理已经结束的预约
+- `ARGV[1]` is the start in milliseconds, `ARGV[2]` is the end in milliseconds, and `ARGV[3]` is `check` or `reserve`
+- `ARGV[4]` is the reservation id, `ARGV[5]` is the owner, and `ARGV[7]` is the idempotency key, reserve only
+- `ARGV[6]` is the current time in milliseconds, used to drop reservations that have already ended
 
-执行顺序：
+Order of execution:
 
-1. `qs` 或 `qe` 不是数字，或者 `qs >= qe`：返回 `-1`，不写任何键。服务层在调用前也会拒绝这种情况，并返回 400。
-2. `ARGV[3]` 不是 `check` 也不是 `reserve`：`error_reply`。
-3. 从 `byStart` 最前面清已经结束的预约，一次最多 200 条。每一条同时从 `byStart`、`byEnd` 和 `bookings` 删除。正文对不上或不是数字时 `error_reply`。
-4. 仅 `reserve`：先看幂等键。同一个键、相同的开始、结束和 owner，返回 `{2, 已有预约 id}`，不再插入。内容不同则 `error_reply`，服务层把它转成 400，正文是 `幂等键已用于不同的预约`。这一步在三步判定之前，所以重复提交不会因为「和自己冲突」得到 409。幂等键还在、正文已经没了时，删掉这个过期的幂等记录，再继续后面的判定。
-5. 按上一节做三步。任一步冲突就 `return 0`，此时还没有写入。
-6. `check` 返回 `1`。`reserve` 在三步通过后写入：正文、`byStart`、`byEnd`，再记下幂等键，返回 `{1, 新 id}`。
+1. `qs` or `qe` is not a number, or `qs >= qe`: return `-1` and write no keys. The service also rejects this case before the call and returns 400.
+2. `ARGV[3]` is neither `check` nor `reserve`: `error_reply`.
+3. Drop reservations that have already ended, starting at the front of `byStart`, at most 200 per call. Each one is removed from `byStart`, `byEnd`, and `bookings` together. A body that does not match, or is not numeric, is an `error_reply`.
+4. Reserve only: look at the idempotency key first. The same key with the same start, end, and owner returns `{2, existing reservation id}` and does not insert. Different contents are an `error_reply`, which the service turns into 400 with body `idempotency key was already used for a different reservation`. This step is before the three-step check, so a repeat submit does not get 409 from "conflicting with itself". If the idempotency key is still present but the body is gone, that stale idempotency record is deleted and the later check continues.
+5. Run the three steps from the previous section. Any conflict does `return 0`, and nothing has been written yet.
+6. `check` returns `1`. `reserve`, after all three steps pass, writes the body, `byStart`, and `byEnd`, records the idempotency key, and returns `{1, new id}`.
 
-`check` 的返回 `1` 表示可以预约，`0` 表示冲突。`0` 在新增接口上变成 HTTP 409。
+For `check`, `1` means the slot can be reserved and `0` means a conflict. `0` becomes HTTP 409 on the create endpoint.
 
-### 删除：`delete.lua`
+### Delete: `delete.lua`
 
-`KEYS` 是 `byStart`、`byEnd`、`bookings`。`ARGV[1]` 是预约 id，`ARGV[2]` 是 owner。
+`KEYS` is `byStart`, `byEnd`, and `bookings`. `ARGV[1]` is the reservation id and `ARGV[2]` is the owner.
 
-- 正文不在：从两个有序集合里摘掉这个成员（如果还在的话），返回 `0`。服务层把它转成 404。编号不会留在索引里。
-- 正文在，但解析不出 owner：`error_reply`。
-- owner 和 `ARGV[2]` 不同：返回 `-2`，不删任何东西。服务层把它转成 403。
-- owner 相符：从 `byStart`、`byEnd` 和正文里一起删除，返回 `1`。HTTP 204。
+- Body absent: remove this member from both sorted sets if it is still there, and return `0`. The service turns that into 404. The id does not stay in the indexes.
+- Body present, but the owner cannot be parsed: `error_reply`.
+- Owner differs from `ARGV[2]`: return `-2` and delete nothing. The service turns that into 403.
+- Owner matches: delete from `byStart`, `byEnd`, and the body together, and return `1`. HTTP 204.
 
-### 查询：`list.lua`
+### List: `list.lua`
 
-`KEYS` 与删除相同。`ARGV[1]` 是当前时间，`ARGV[2]` 是 offset，`ARGV[3]` 是 limit。
+`KEYS` matches delete. `ARGV[1]` is the current time, `ARGV[2]` is the offset, and `ARGV[3]` is the limit.
 
-先按上面的规则清理已经结束的预约（同样是三处一起删，正文缺失则报错），再按开始时间升序取一页：`ZRANGE byStart offset (offset + limit - 1)`。某一条的正文缺失时 `error_reply`，不把残缺记录返回去。返回值是扁平数组：id、正文、id、正文……服务层再拼成 JSON。
+First drop reservations that have already ended, under the same rule (the same three places, and a missing body is an error). Then take one page in ascending start order: `ZRANGE byStart offset (offset + limit - 1)`. A missing body is an `error_reply`. A partial record is not returned. The return value is a flat array: id, body, id, body, and so on. The service turns that into JSON.
 
-offset 为负或 limit 小于 1 时，脚本 `error_reply`。服务层另外限制 limit 最大 200，默认 offset 为 0、limit 为 50。
+A negative offset or a limit below 1 is an `error_reply`. The service also caps limit at 200. The defaults are offset 0 and limit 50.
 
-## HTTP 接口
+## HTTP API
 
-基址是本机 Spring Boot，默认端口 8080。请求和响应都是 JSON。除了 204，错误响应都是 `{"error":"原因"}`，包括 415 和 500。
+The base is a local Spring Boot process, default port 8080. Requests and responses are JSON. Except for 204, every error response is `{"error":"reason"}`, including 415 and 500.
 
-连接写在 `src/main/resources/application.yml`：主机、端口、数据库、密码、超时、连接池上限和等待时间。时间窗口是 `reservation.max-duration-ms`（默认 24 小时）、`reservation.max-lead-ms`（默认 30 天）、`reservation.clock-skew-ms`（默认 1 分钟）。
+The connection is in `src/main/resources/application.yml`: host, port, database, password, timeout, pool maximum, and wait time. The time window is `reservation.max-duration-ms` (default 24 hours), `reservation.max-lead-ms` (default 30 days), and `reservation.clock-skew-ms` (default 1 minute).
 
-### 判定
+### Availability
 
 `POST /api/piles/{pileId}/availability`
 
@@ -128,68 +128,68 @@ offset 为负或 limit 小于 1 时，脚本 `error_reply`。服务层另外限�
 {"start": 36000000, "end": 43200000}
 ```
 
-- `200`：`{"available": true}` 或 `{"available": false}`
-- 冲突只体现在 `available: false`，这个接口不返回 409
-- 不需要 `X-Owner` 和 `Idempotency-Key`
+- `200`: `{"available": true}` or `{"available": false}`
+- A conflict appears only as `available: false`. This endpoint does not return 409
+- `X-Owner` and `Idempotency-Key` are not required
 
-`36000000` 和 `43200000` 是从当天 00:00 起算的 10:00 和 12:00，用来和测试里的钟点对齐。线上请求用真实的毫秒时间戳，比较规则相同。开始时间如果已经过去（超过允许的时钟偏差），判定接口同样返回 400。
+`36000000` and `43200000` are 10:00 and 12:00 counted from 00:00 that day, so they line up with the clock times in the tests. A live request uses a real millisecond timestamp. The comparison rules are the same. If the start has already passed, beyond the allowed clock skew, the availability endpoint also returns 400.
 
-### 新增
+### Create
 
 `POST /api/piles/{pileId}/reservations`
 
-请求头：
+Headers:
 
 - `Content-Type: application/json`
-- `X-Owner`：1 到 64 个字符，字母、数字和 `.` `_` `@` `-`
-- `Idempotency-Key`：字符集和长度与 `X-Owner` 相同
+- `X-Owner`: 1 to 64 characters, letters, digits, and `.` `_` `@` `-`
+- `Idempotency-Key`: the same character set and length as `X-Owner`
 
-请求体仍是 `{"start": <整数>, "end": <整数>}`。
+The body is still `{"start": <integer>, "end": <integer>}`.
 
-- `201`：`{"id","pileId","start","end","owner"}`。同一个幂等键、相同时间和同一个 owner 再次提交，也是 201，`id` 是已有的那条。
-- `409`：`{"error":"该时段与已有预约冲突"}`
-- `400`：时间、桩号、请求头不合法，或这个幂等键已经用于不同的预约
+- `201`: `{"id","pileId","start","end","owner"}`. Submitting the same idempotency key, the same times, and the same owner again is also 201, and `id` is the existing one.
+- `409`: `{"error":"the time slot conflicts with an existing reservation"}`
+- `400`: the time, pile id, or headers are invalid, or this idempotency key was already used for a different reservation
 
-预约 id 由服务端用 UUID 生成。重复提交命中已有预约时，响应里的 id 是原来的那个，不是这次新生成、又被丢掉的那个。
+The reservation id is a UUID generated by the server. When a repeat submit hits an existing reservation, the id in the response is the original one, not the id generated for this call and then discarded.
 
-### 删除
+### Delete
 
 `DELETE /api/piles/{pileId}/reservations/{id}`
 
-请求头要带 `X-Owner`。
+The request must send `X-Owner`.
 
-- `204`：删掉了，没有正文
-- `403`：`{"error":"只能删除自己的预约"}`
-- `404`：编号不存在。如果正文已经没了、两个有序集合里还留着这个编号，接口在摘掉这两个成员之后仍然返回 404
+- `204`: deleted, no body
+- `403`: `{"error":"you can delete only your own reservation"}`
+- `404`: the id does not exist. If the body is already gone but both sorted sets still hold the id, the endpoint still returns 404 after removing those two members
 
-### 查询
+### List
 
 `GET /api/piles/{pileId}/reservations?offset=0&limit=50`
 
-- `200`：JSON 数组，按开始时间升序。没有预约时是 `[]`
-- 元素形状与新增成功时相同
-- `400`：offset 为负，或 limit 不在 1 到 200 之间，或桩号不合法
+- `200`: a JSON array in ascending start order. No reservations produces `[]`
+- Each element has the same shape as a successful create
+- `400`: offset is negative, limit is not from 1 to 200, or the pile id is invalid
 
-## 输入限制
+## Input limits
 
-服务层在调用 Redis 之前检查：
+The service checks these before it calls Redis:
 
-- 桩号匹配 `[A-Za-z0-9_-]{1,64}`
-- 开始和结束都在 `0` 到 `2^53-1` 之间，并且开始小于结束
-- 时长不超过 `max-duration-ms`
-- 开始时间不早于现在减去 `clock-skew-ms`
-- 开始时间不晚于现在加上 `max-lead-ms`
+- The pile id matches `[A-Za-z0-9_-]{1,64}`
+- Start and end are both between `0` and `2^53-1`, and start is less than end
+- The duration does not exceed `max-duration-ms`
+- The start is not earlier than now minus `clock-skew-ms`
+- The start is not later than now plus `max-lead-ms`
 
-Jackson 关掉了标量强制转换，也不接受用小数去填整数。`"start":"100"`、`100.9` 这类写法返回 400，正文是 JSON。`Content-Type` 不是 `application/json` 时返回 415，正文同样是 JSON。没有单独处理的异常返回 500，正文是 `{"error":"服务器内部错误"}`。Redis 客户端抛出的错误也是 500，`error` 字段里是异常信息，例如索引和正文不一致。
+Jackson has scalar coercion turned off, and it does not accept a fraction in an integer field. Values such as `"start":"100"` and `100.9` return 400 with a JSON body. A `Content-Type` other than `application/json` returns 415, also with a JSON body. An exception with no specific handler returns 500 and body `{"error":"internal server error"}`. An error thrown by the Redis client is also 500, and the `error` field is the exception message, for example an index that does not match the body.
 
-## 代码位置
+## Where the code is
 
-- 三步判定（纯 Java）：`src/main/java/com/evcharger/reservation/domain/ConflictChecker.java`
-- 单元测试：`src/test/java/com/evcharger/reservation/domain/ConflictCheckerTest.java`
-- 键名与脚本文本测试：`src/test/java/com/evcharger/reservation/redis/RedisLayoutTest.java`
-- 键名：`src/main/java/com/evcharger/reservation/redis/RedisKeys.java`
-- 调用脚本、校验、`EVALSHA`：`src/main/java/com/evcharger/reservation/service/ReservationService.java`
-- HTTP：`src/main/java/com/evcharger/reservation/web/ReservationController.java`、`ApiExceptionHandler.java`
-- 连接池：`src/main/java/com/evcharger/reservation/config/RedisConfig.java`
+- Three-step check (pure Java): `src/main/java/com/evcharger/reservation/domain/ConflictChecker.java`
+- Unit tests: `src/test/java/com/evcharger/reservation/domain/ConflictCheckerTest.java`
+- Key-name and script-text tests: `src/test/java/com/evcharger/reservation/redis/RedisLayoutTest.java`
+- Key names: `src/main/java/com/evcharger/reservation/redis/RedisKeys.java`
+- Script calls, validation, and `EVALSHA`: `src/main/java/com/evcharger/reservation/service/ReservationService.java`
+- HTTP: `src/main/java/com/evcharger/reservation/web/ReservationController.java` and `ApiExceptionHandler.java`
+- Connection pool: `src/main/java/com/evcharger/reservation/config/RedisConfig.java`
 
-`mvn test` 不连接 Redis。它核对内存里的三步规则，以及脚本里确实按 `byStart` / `byEnd` 做了这三步。连上真实 Redis 之后的接口行为，要用运行中的服务自己调一次。
+`mvn test` does not connect to Redis. It checks the three-step rule in memory, and it checks that the scripts really do those three steps with `byStart` and `byEnd`. Behavior against a live Redis server has to be exercised on a running service.

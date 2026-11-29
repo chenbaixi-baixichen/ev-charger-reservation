@@ -1,11 +1,11 @@
--- 删除一条预约。owner 不符时不删除。
--- 正文已经不在、但有序集合里还留着这个成员时，把两边的成员都摘掉。
+-- Delete one reservation. If the owner does not match, delete nothing.
+-- If the body is already gone but a sorted set still holds this member, remove the member from both sets.
 -- KEYS[1] = ev:pile:{pileId}:byStart
 -- KEYS[2] = ev:pile:{pileId}:byEnd
 -- KEYS[3] = ev:pile:{pileId}:bookings
--- ARGV[1] = 预约 id
+-- ARGV[1] = reservation id
 -- ARGV[2] = owner
--- 返回 1 已删除，0 不存在，-2 不属于该调用者。
+-- Returns 1 when deleted, 0 when absent, and -2 when the reservation does not belong to this caller.
 
 local body = redis.call('HGET', KEYS[3], ARGV[1])
 if body == false or body == nil then
@@ -16,7 +16,7 @@ end
 
 local owner = string.match(body, '^%-?%d+|%-?%d+|(.*)$')
 if owner == nil then
-  return redis.error_reply('预约正文无法解析: ' .. ARGV[1])
+  return redis.error_reply('reservation body cannot be parsed: ' .. ARGV[1])
 end
 if owner ~= ARGV[2] then
   return -2

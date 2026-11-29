@@ -1,66 +1,66 @@
-# 充电桩预约判定与 Redis 方案（供审核）
+# Charger reservation check and Redis scheme (for review)
 
-审核后仍保留三步判定和 byEnd，当前行为以 README.md 和 docs/redis-and-api.md 为准。
+After review, the three-step check and byEnd stay. Current behavior is defined by algorithm.md and docs/redis-and-api.md.
 
-## 给审核 AI 的指令
+## Instructions for the reviewing AI
 
-你在审核本文件 `docs/scheme-for-review.md` 描述的充电桩预约判定与 Redis 方案。审核意见必须写入 `docs/scheme-review.md`（与本文件同目录）。不要覆盖本方案文件，不要写到别的路径。
+You are reviewing the charger reservation check and Redis scheme described in this file, `docs/scheme-for-review.md`. The review must be written to `docs/scheme-review.md` (the same directory as this file). Do not overwrite this scheme file, and do not write to any other path.
 
-审核文档用中文，至少包括：结论（通过 / 有问题）、算法正确性、Redis 键与 member/score 是否足够支撑 O(log n) 判定、并发与不变量、边界与 id 唯一性、发现的缺陷或可改进点。有问题要指出本文相应小节。
+Write the review in English. Include at least: a verdict (pass / problems found), algorithm correctness, whether the Redis keys and member/score are enough for an O(log n) check, concurrency and invariants, boundaries and id uniqueness, and defects or improvements you find. If there is a problem, point at the matching section of this document.
 
-下文按已经落地的实现描述，对应 `src/main/resources/lua/check_and_reserve.lua`、`src/main/resources/lua/delete.lua`、`docs/redis-and-api.md` 和 `docs/correctness.md`。键名里的 `{pileId}`、`{reservationId}` 只是占位符，实际键名不含花括号。例如桩 `P1`、预约 `6f1c8a2e-3b64-4e1a-9c70-1d2f5a6b7c8d` 对应 `ev:pile:P1:byStart`、`ev:pile:P1:byEnd`、`ev:res:6f1c8a2e-3b64-4e1a-9c70-1d2f5a6b7c8d`。
+The rest of this file describes the implementation that was in place, corresponding to `src/main/resources/lua/check_and_reserve.lua`, `src/main/resources/lua/delete.lua`, `docs/redis-and-api.md`, and `docs/correctness.md`. `{pileId}` and `{reservationId}` in key names are placeholders only. The actual key names do not contain braces. For example, pile `P1` and reservation `6f1c8a2e-3b64-4e1a-9c70-1d2f5a6b7c8d` correspond to `ev:pile:P1:byStart`, `ev:pile:P1:byEnd`, and `ev:res:6f1c8a2e-3b64-4e1a-9c70-1d2f5a6b7c8d`.
 
-## 1. 问题
+## 1. Problem
 
-一次预约只针对一个充电桩。路径上的 `pileId` 决定读哪一组键。其他桩的预约不参与这次判定。
+One reservation is for one charger. `pileId` on the path decides which group of keys is read. Reservations on other piles do not take part in this check.
 
-时间是毫秒时间戳，类型是 Java `long`（Unix epoch millis）。本文例子为了和钟点对齐，使用从当天 `00:00` 起算的毫秒；线上请求使用真实 epoch millis，比较规则相同。Redis 的 ZSET score 是双精度浮点。小于 2^53（约 9.01e15）的整数可以精确表示，毫秒时间戳远小于这个上限，用 score 做范围查询不会丢精度。
+Times are millisecond timestamps, Java `long` (Unix epoch millis). Examples in this document use milliseconds counted from `00:00` that day so they line up with clock times. A live request uses real epoch millis. The comparison rules are the same. A Redis ZSET score is a double. Integers below 2^53 (about 9.01e15) are exact. Millisecond timestamps are far below that bound, so a range query on the score does not lose precision.
 
-区间是左闭右闭。已有预约记为 `[s, e]`，请求记为 `[qs, qe]`。冲突当且仅当：
+Intervals are closed on both ends. An existing reservation is `[s, e]` and the request is `[qs, qe]`. They conflict if and only if:
 
 ```text
-s < qe 且 qs < e
+s < qe and qs < e
 ```
 
-只共享一个端点可以预约。`e == qs` 或 `s == qe` 时，上面两个严格不等号不会同时成立。
+Sharing only one endpoint can be reserved. When `e == qs` or `s == qe`, the two strict inequalities do not both hold.
 
-每段已保存的预约必须 `start < end`（正时长）。`qs >= qe` 是非法请求，HTTP 返回 400。它既不是「可以预约」，也不是「不可预约」。
+Every stored reservation must have `start < end` (positive duration). `qs >= qe` is an illegal request, and HTTP returns 400. It is neither "can be reserved" nor "cannot be reserved".
 
-同一桩上已有的预约必须两两不冲突：任意两段不同的预约 `A`、`B` 满足 `A.end <= B.start` 或 `B.end <= A.start`。这个不变量由新增接口的 Lua 维护，见第 7 节。
+Existing reservations on the same pile must be pairwise non-conflicting: any two distinct reservations `A` and `B` satisfy `A.end <= B.start` or `B.end <= A.start`. The create endpoint's Lua maintains this invariant. See section 7.
 
-## 2. 三步判定
+## 2. The three-step check
 
-在该桩已有预约里做三次邻居查找。任一步成立就不可预约。三条都不成立才可以预约。
+Three neighbor lookups run over the reservations already stored on that pile. Any one step means the slot cannot be reserved. The slot can be reserved only when all three fail to reject.
 
-1. 在 `s <= qs` 的预约里取开始时间最大的 `L`。若 `L` 存在且 `L.end > qs`，冲突。
-2. 在 `e >= qe` 的预约里取结束时间最小的 `R`。若 `R` 存在且 `R.start < qe`，冲突。
-3. 在 `s > qs` 的预约里取开始时间最小的 `M`。若 `M` 存在且 `M.end < qe`，冲突。
+1. Among reservations with `s <= qs`, take `L`, the one with the greatest start. If `L` exists and `L.end > qs`, it is a conflict.
+2. Among reservations with `e >= qe`, take `R`, the one with the least end. If `R` exists and `R.start < qe`, it is a conflict.
+3. Among reservations with `s > qs`, take `M`, the one with the least start. If `M` exists and `M.end < qe`, it is a conflict.
 
-第 3 步专门抓「请求把已有预约整段包住」：`qs < s` 且 `e < qe`。这种预约的开始时间大于 `qs`，进不了第 1 步的候选；结束时间小于 `qe`，进不了第 2 步的候选。
+Step 3 catches a request that contains an existing reservation entirely: `qs < s` and `e < qe`. That reservation starts after `qs`, so it is not a step-1 candidate, and it ends before `qe`, so it is not a step-2 candidate.
 
-在「每段都是正时长」并且「同一桩预约两两不冲突」的前提下，这三条拒绝条件成立，当且仅当存在一段已有预约与请求冲突。因此空闲时段不会被判成占用，冲突时段也不会被判成可预约。
+Assume every interval has positive duration and reservations on the same pile are pairwise non-conflicting. Then these three rejection conditions hold if and only if some existing reservation conflicts with the request. A free interval is not marked occupied, and a conflicting interval is not marked available.
 
-可靠性（判成不可预约时，该邻居确实与请求冲突）只需要正时长和 `qs < qe`：
+Soundness (when the check says unavailable, that neighbor really conflicts with the request) needs only positive duration and `qs < qe`:
 
-- 第 1 步得到 `L.s <= qs < L.e`。再由 `qs < qe` 得到 `L.s < qe`，所以 `L` 与请求冲突。
-- 第 2 步得到 `R.s < qe <= R.e`。再由 `qs < qe` 得到 `qs < R.e`，所以 `R` 与请求冲突。
-- 第 3 步得到 `qs < M.s < M.e < qe`，所以 `M.s < qe` 且 `qs < M.e`。
+- Step 1 yields `L.s <= qs < L.e`. Then `qs < qe` yields `L.s < qe`, so `L` conflicts with the request.
+- Step 2 yields `R.s < qe <= R.e`. Then `qs < qe` yields `qs < R.e`, so `R` conflicts with the request.
+- Step 3 yields `qs < M.s < M.e < qe`, so `M.s < qe` and `qs < M.e`.
 
-完备性按冲突预约 `I` 的位置分成三类，每一类都会让对应的那一步成立：
+Completeness splits a conflicting reservation `I` into three positions, and each position makes the matching step hold:
 
-- `I.s <= qs`：左侧伸进，以及整段盖住请求。开始时间最大的 `L` 就是 `I`，第 1 步拒绝。
-- `qs < I.s` 且 `I.e >= qe`：右端对齐（`I.e = qe`）和右端探出（`I.e > qe`）。结束时间最小的 `R` 就是 `I`，第 2 步拒绝。
-- `qs < I.s` 且 `I.e < qe`：被请求整段包住。前两步的候选集都不含 `I`。开始时间最小的 `M` 要么就是 `I`，要么是更靠左、结束时间仍小于 `qe` 的一段，第 3 步拒绝。
+- `I.s <= qs`: intrusion from the left, and a reservation that covers the whole request. The greatest start `L` is `I`, and step 1 rejects.
+- `qs < I.s` and `I.e >= qe`: the right end aligns (`I.e = qe`) or overhangs (`I.e > qe`). The least end `R` is `I`, and step 2 rejects.
+- `qs < I.s` and `I.e < qe`: the request contains the whole reservation. The candidate sets of the first two steps do not include `I`. The least start `M` is either `I` itself or a reservation further left whose end is still below `qe`, and step 3 rejects.
 
-两两不冲突还推出同一桩上的开始时间互不相同，结束时间也互不相同。极值若存在就是唯一的，邻居查找不会在相同 score 里挑错一条。完整归纳和反证在 `docs/correctness.md`。机器可检查的证明在项目根目录 `EvReserve.lean`，主定理是 `rejects_iff_overlap`。旧算法去掉第 3 步后，会把下面的「被包住」例子误判为可预约；Lean 里的 `oldRejects_misses_contained` 固定了这个反例。
+Pairwise non-overlapping also implies that start times on one pile are distinct, and end times are distinct. An extreme, when it exists, is unique, so a neighbor lookup does not pick the wrong member among equal scores. The full induction and contradiction are in `docs/correctness.md`. The machine-checked proof is `EvReserve.lean` in the project root. The main theorem is `rejects_iff_overlap`. The old algorithm, after step 3 is removed, wrongly treats the "contained" example below as available. `oldRejects_misses_contained` in Lean fixes that counterexample.
 
-纯内存的同一套三步在 `ConflictChecker`，比较方向与 Lua 一致，不访问 Redis。线上判定走 Lua。
+The same three steps in memory are `ConflictChecker`. The comparison directions match Lua, and that class does not touch Redis. The live check runs in Lua.
 
-### 时刻例子
+### Clock-time examples
 
-下面每一个请求都是 `[10:00, 12:00]`。从 `00:00` 起算时，`10:00` 是 `36000000` 毫秒，`12:00` 是 `43200000` 毫秒。
+Every request below is `[10:00, 12:00]`. Counted from `00:00`, `10:00` is `36000000` milliseconds and `12:00` is `43200000` milliseconds.
 
-| 钟点 | 毫秒 |
+| Clock time | Milliseconds |
 | --- | --- |
 | 08:00 | 28800000 |
 | 09:00 | 32400000 |
@@ -71,115 +71,115 @@ s < qe 且 qs < e
 | 13:00 | 46800000 |
 | 14:00 | 50400000 |
 
-| 已有预约 | 结果 | 哪一步 |
+| Existing reservation | Result | Which step |
 | --- | --- | --- |
-| `[09:00, 10:30]` | 不可预约 | 第 1 步。左侧伸进：`09:00 <= 10:00`，且 `10:30 > 10:00` |
-| `[09:00, 13:00]` | 不可预约 | 第 1 步。整段盖住请求：`09:00 <= 10:00`，且 `13:00 > 10:00` |
-| `[10:30, 12:00]` | 不可预约 | 第 2 步。右端对齐：`12:00 >= 12:00`，且 `10:30 < 12:00` |
-| `[10:30, 13:00]` | 不可预约 | 第 2 步。右端探出：`13:00 >= 12:00`，且 `10:30 < 12:00` |
-| `[10:30, 11:30]` | 不可预约 | 第 3 步。被请求整段包住：`10:30 > 10:00`，且 `11:30 < 12:00` |
-| `[08:00, 10:00]` | 可以预约 | 只在左端点 `10:00` 相接。第 1 步能找到它，但 `10:00 > 10:00` 不成立 |
-| `[12:00, 13:00]` | 可以预约 | 只在右端点 `12:00` 相接。第 2 步能找到它，但 `12:00 < 12:00` 不成立；第 3 步的 `13:00 < 12:00` 也不成立 |
-| `[13:00, 14:00]` | 可以预约 | 完全落在请求右侧。第 2 步能找到它，但 `13:00 < 12:00` 不成立；第 3 步的 `14:00 < 12:00` 也不成立 |
-| 空桩 | 可以预约 | 三次查找都没有邻居 |
+| `[09:00, 10:30]` | unavailable | Step 1. Intrudes from the left: `09:00 <= 10:00`, and `10:30 > 10:00` |
+| `[09:00, 13:00]` | unavailable | Step 1. Covers the whole request: `09:00 <= 10:00`, and `13:00 > 10:00` |
+| `[10:30, 12:00]` | unavailable | Step 2. Right end aligned: `12:00 >= 12:00`, and `10:30 < 12:00` |
+| `[10:30, 13:00]` | unavailable | Step 2. Right end overhangs: `13:00 >= 12:00`, and `10:30 < 12:00` |
+| `[10:30, 11:30]` | unavailable | Step 3. Contained entirely by the request: `10:30 > 10:00`, and `11:30 < 12:00` |
+| `[08:00, 10:00]` | available | Touches only at the left endpoint `10:00`. Step 1 can find it, but `10:00 > 10:00` is false |
+| `[12:00, 13:00]` | available | Touches only at the right endpoint `12:00`. Step 2 can find it, but `12:00 < 12:00` is false; step 3's `13:00 < 12:00` is also false |
+| `[13:00, 14:00]` | available | Lies entirely to the right of the request. Step 2 can find it, but `13:00 < 12:00` is false; step 3's `14:00 < 12:00` is also false |
+| empty pile | available | All three lookups find no neighbor |
 
-找到邻居还不够，必须再比较另一端。端点相接和完全落在右侧都会被某一步找到，但另一端的严格比较失败，所以仍然可以预约。
+Finding a neighbor is not enough. The other endpoint must still be compared. Touching at an endpoint, and lying entirely to the right, are found by some step, but the strict comparison on the other endpoint fails, so the slot can still be reserved.
 
-被包住的 `[10:30, 11:30]` 是第 3 步存在的原因。`10:30 <= 10:00` 不成立，第 1 步没有这名候选。`11:30 >= 12:00` 不成立，第 2 步没有这名候选。两段时间却在 `10:30` 到 `11:30` 上冲突：`10:30 < 12:00` 且 `10:00 < 11:30`。
+The contained `[10:30, 11:30]` is why step 3 exists. `10:30 <= 10:00` is false, so step 1 has no such candidate. `11:30 >= 12:00` is false, so step 2 has no such candidate. The two intervals still conflict from `10:30` to `11:30`: `10:30 < 12:00` and `10:00 < 11:30`.
 
-## 3. Redis 键、member 与 score
+## 3. Redis keys, member, and score
 
-每个桩独占两个有序集合。成员是预约 id，score 是毫秒时间戳。预约正文放在哈希里。不使用 `KEYS` 或 `SCAN` 扫全库。
+Each pile owns two sorted sets. The member is the reservation id and the score is a millisecond timestamp. The reservation body lives in a hash. The scheme does not scan the whole database with `KEYS` or `SCAN`.
 
-- ZSET `ev:pile:{pileId}:byStart`：score = `start`，member = `reservationId`
-- ZSET `ev:pile:{pileId}:byEnd`：score = `end`，member = `reservationId`
-- HASH `ev:res:{reservationId}`：字段 `pileId`、`start`、`end`，值都是十进制字符串
+- ZSET `ev:pile:{pileId}:byStart`: score = `start`, member = `reservationId`
+- ZSET `ev:pile:{pileId}:byEnd`: score = `end`, member = `reservationId`
+- HASH `ev:res:{reservationId}`: fields `pileId`, `start`, `end`, all decimal strings
 
-`start` / `end` 以哈希里的字符串为准返回给客户端。ZSET 的 score 只负责排序和邻居查找。两个 ZSET 的 member 是同一条预约的同一个 UUID，删除时才能用这一个 id 从两边同时摘掉。
+`start` and `end` returned to the client come from the strings in the hash. A ZSET score is only for ordering and neighbor lookup. The two ZSETs use the same UUID as the member for one reservation, so delete can remove that one id from both sides.
 
-桩号放在 ZSET 的键名里。一次 `ZRANGEBYSCORE` / `ZREVRANGEBYSCORE` 只进入这一桩自己的有序集合。复杂度里的 `n` 是该桩的预约条数，也就是这个 ZSET 的成员个数，不是全库预约条数。桩 `P1` 和桩 `P2` 的预约不会排进同一个跳表。
+The pile id is in the ZSET key name. One `ZRANGEBYSCORE` or `ZREVRANGEBYSCORE` enters only that pile's sorted set. `n` in the complexity is the number of reservations on that pile, which is the number of members in this ZSET, not the number of reservations in the whole database. Reservations for pile `P1` and pile `P2` are not placed in the same skiplist.
 
-member 是预约 UUID，不是桩号。同一个 ZSET 里 member 唯一：对已存在的 member 再 `ZADD`，只会更新它的 score，不会新增一条预约。假如 member 用桩号，`ev:pile:P1:byStart` 里永远只有一个 member `P1`，这个桩就只能留下一条预约。邻居命令返回的也是 member，随后要拼出 `ev:res:{member}` 去读另一端，所以 member 必须能定位到这一条预约，而不能是桩号，也不能是时间戳。时间戳已经放在 score 里；哈希键还需要一个稳定的预约 id。
+The member is the reservation UUID, not the pile id. Members in one ZSET are unique: `ZADD` of a member that already exists only updates its score and does not add another reservation. If the member were the pile id, `ev:pile:P1:byStart` would forever contain only the one member `P1`, and that pile could keep only one reservation. A neighbor command also returns the member, and the next step builds `ev:res:{member}` to read the other endpoint, so the member must locate this reservation. It cannot be the pile id, and it cannot be the timestamp. The timestamp is already the score. The hash key still needs a stable reservation id.
 
-桩号和预约 id 不能共用同一个标识，两条预约也不能共用同一个 id。
+The pile id and the reservation id cannot share one identifier, and two reservations cannot share one id.
 
-- 桩号决定读哪一个 ZSET。预约 id 决定 ZSET 里的哪一个 member，以及 `ev:res:{reservationId}` 这一条哈希。哈希键名里没有桩号。
-- 两个角色合成一个字符串之后，要么 ZSET 无法在桩内区分多条预约，要么不同预约写进同一个 `ev:res:` 键。
-- 两条预约若使用同一个 id，后一次 `HSET` 会覆盖前一条的 `pileId`、`start`、`end`；同一桩上后一次 `ZADD` 同一个 member 也只会留下一个 score。`ZREM` 同样只能摘掉这一个 member。
+- The pile id decides which ZSET is read. The reservation id decides which member that is, and which hash `ev:res:{reservationId}` that is. The hash key name does not contain the pile id.
+- Once the two roles are folded into one string, either the ZSET cannot tell multiple reservations apart inside one pile, or different reservations write the same `ev:res:` key.
+- If two reservations use the same id, the later `HSET` overwrites the earlier `pileId`, `start`, and `end`. A later `ZADD` of the same member on the same pile also leaves only one score. `ZREM` can remove only that one member.
 
-预约 id 由服务层在调用 Lua 之前用 `UUID.randomUUID()` 生成，是全局唯一的字符串。`ev:res:{reservationId}` 在所有桩之间共用一个键空间。id 若只在某个桩内部唯一，另一个桩仍可能生成同一个字符串，后写入的哈希会盖掉先写入的哈希；删除时还会按哈希里剩下的那个 `pileId` 做归属判断。UUID 使每条预约占用独立的 `ev:res:` 键。脚本本身不检查这个键是否已经存在，唯一性来自 UUID，不来自 `SET NX` 一类的存在检查。
+The service generates the reservation id with `UUID.randomUUID()` before it calls Lua. The id is a globally unique string. `ev:res:{reservationId}` shares one key space across all piles. If an id were unique only inside one pile, another pile could still generate the same string, and the later hash would overwrite the earlier hash. Delete would then judge ownership from the `pileId` left in that hash. A UUID gives each reservation its own `ev:res:` key. The script itself does not check whether that key already exists. Uniqueness comes from the UUID, not from an existence check such as `SET NX`.
 
-在正时长和两两不冲突之下，同一桩的 start 互不相同，end 也互不相同，所以每个 score 在该桩的对应 ZSET 里只对应一个 member。Redis 在 score 相同时会再按 member 字典序排序；不变量使判定用到的极值不依赖这个次序。
+Under positive duration and pairwise non-overlapping, starts on one pile are distinct and ends are distinct, so each score in that pile's matching ZSET corresponds to one member. When scores are equal, Redis orders further by member lexicographically. The invariant makes the extremes used by the check independent of that order.
 
-## 4. 三步如何落到 Redis 命令
+## 4. How the three steps become Redis commands
 
-ZSET 按 score 升序排在跳表上。带 `LIMIT 0 1` 的范围命令先用跳表定位区间边界，再只取 1 个 member。Redis 对 `ZRANGEBYSCORE` 的复杂度是 O(log N + M)，这里 M = 1，因此是 O(log n)。`ZREVRANGEBYSCORE` 同样。随后 `HGET` 读哈希里的一个字段，相对 `n` 是 O(1)。三次判定合起来仍是 O(log n)，`n` 是该桩预约条数。这不是把该桩预约全部取回再在客户端比较。
+A ZSET is ordered by score on a skiplist. A range command with `LIMIT 0 1` locates the range boundary on the skiplist and then takes only 1 member. Redis complexity for `ZRANGEBYSCORE` is O(log N + M). Here M = 1, so it is O(log n). `ZREVRANGEBYSCORE` is the same. The following `HGET` reads one hash field and is O(1) relative to `n`. The three checks together are still O(log n), where `n` is the number of reservations on that pile. This is not "fetch every reservation on the pile and compare on the client".
 
-| 步骤 | 命令 | 取到 member 之后 |
+| Step | Command | After the member is taken |
 | --- | --- | --- |
-| 1. `s <= qs` 中 start 最大的 `L` | `ZREVRANGEBYSCORE ev:pile:{pileId}:byStart qs -inf LIMIT 0 1` | `HGET ev:res:{id} end`，比较 `end > qs` |
-| 2. `e >= qe` 中 end 最小的 `R` | `ZRANGEBYSCORE ev:pile:{pileId}:byEnd qe +inf LIMIT 0 1` | `HGET ev:res:{id} start`，比较 `start < qe` |
-| 3. `s > qs` 中 start 最小的 `M` | `ZRANGEBYSCORE ev:pile:{pileId}:byStart (qs +inf LIMIT 0 1` | `HGET ev:res:{id} end`，比较 `end < qe` |
+| 1. Greatest start `L` among `s <= qs` | `ZREVRANGEBYSCORE ev:pile:{pileId}:byStart qs -inf LIMIT 0 1` | `HGET ev:res:{id} end`, compare `end > qs` |
+| 2. Least end `R` among `e >= qe` | `ZRANGEBYSCORE ev:pile:{pileId}:byEnd qe +inf LIMIT 0 1` | `HGET ev:res:{id} start`, compare `start < qe` |
+| 3. Least start `M` among `s > qs` | `ZRANGEBYSCORE ev:pile:{pileId}:byStart (qs +inf LIMIT 0 1` | `HGET ev:res:{id} end`, compare `end < qe` |
 
-第 1 步的上限 `qs` 是闭的。`ZREVRANGEBYSCORE` 从高分往低分走，第一个 score 不超过 `qs` 的 member 就是开始时间最大的 `L`。第 2 步的下限 `qe` 是闭的。`ZRANGEBYSCORE` 从低分往高分走，第一个 score 不小于 `qe` 的 member 就是结束时间最小的 `R`。第 3 步的 `(qs` 是 Redis 开区间，不含 score 等于 `qs` 的成员，所以取到的是严格大于 `qs` 的最小 start。
+The upper bound `qs` in step 1 is closed. `ZREVRANGEBYSCORE` walks from high score to low score. The first member whose score does not exceed `qs` is `L`, the greatest start. The lower bound `qe` in step 2 is closed. `ZRANGEBYSCORE` walks from low score to high score. The first member whose score is not below `qe` is `R`, the least end. `(qs` in step 3 is a Redis open interval. It excludes members whose score equals `qs`, so the member taken is the least start strictly greater than `qs`.
 
-命令里的 id 要等 ZSET 返回才知道，因此 Lua 用 `'ev:res:' .. member` 去 `HGET`，而不是事先把每条预约的哈希放进 `KEYS`。这是单机 Redis（`localhost:6379`，数据库 `0`）上的用法。
+The id in the command is known only after the ZSET returns, so Lua `HGET`s `'ev:res:' .. member` instead of putting every reservation hash into `KEYS` in advance. This is the usage on a single-node Redis (`localhost:6379`, database `0`).
 
-下面命令里的桩是 `P1`，请求仍是 `[10:00, 12:00]`，也就是 `qs = 36000000`、`qe = 43200000`。
+In the commands below the pile is `P1` and the request is still `[10:00, 12:00]`, that is `qs = 36000000` and `qe = 43200000`.
 
-左侧伸进，已有 `[09:00, 10:30]`（start `32400000`，end `37800000`）。第 1 步就能拒绝，后面两步不会再执行：
+Intrusion from the left, existing `[09:00, 10:30]` (start `32400000`, end `37800000`). Step 1 rejects, and the later two steps do not run:
 
 ```text
 ZREVRANGEBYSCORE ev:pile:P1:byStart 36000000 -inf LIMIT 0 1
-HGET ev:res:<该 member> end
+HGET ev:res:<that member> end
 ```
 
-`end` 为 `37800000`，`37800000 > 36000000`，判定为冲突。
+`end` is `37800000`. `37800000 > 36000000`, so this is a conflict.
 
-右端对齐，已有 `[10:30, 12:00]`（start `37800000`，end `43200000`）。没有任何 start `<= 36000000` 的预约时，第 1 步为空。第 2 步：
+Right end aligned, existing `[10:30, 12:00]` (start `37800000`, end `43200000`). When no reservation has start `<= 36000000`, step 1 is empty. Step 2:
 
 ```text
 ZRANGEBYSCORE ev:pile:P1:byEnd 43200000 +inf LIMIT 0 1
-HGET ev:res:<该 member> start
+HGET ev:res:<that member> start
 ```
 
-`start` 为 `37800000`，`37800000 < 43200000`，判定为冲突。
+`start` is `37800000`. `37800000 < 43200000`, so this is a conflict.
 
-被请求整段包住，已有 `[10:30, 11:30]`（start `37800000`，end `41400000`）。第 1 步的闭区间上限 `36000000` 够不着 `37800000`。第 2 步的闭区间下限 `43200000` 够不着 `41400000`。第 3 步：
+Contained entirely by the request, existing `[10:30, 11:30]` (start `37800000`, end `41400000`). Step 1's closed upper bound `36000000` does not reach `37800000`. Step 2's closed lower bound `43200000` does not reach `41400000`. Step 3:
 
 ```text
 ZRANGEBYSCORE ev:pile:P1:byStart (36000000 +inf LIMIT 0 1
-HGET ev:res:<该 member> end
+HGET ev:res:<that member> end
 ```
 
-`end` 为 `41400000`，`41400000 < 43200000`，判定为冲突。
+`end` is `41400000`. `41400000 < 43200000`, so this is a conflict.
 
-只在左端点相接，已有 `[08:00, 10:00]`（end `36000000`）。第 1 步能返回它，但 `36000000 > 36000000` 不成立。它的 end 不进入第 2 步，它的 start 不进入第 3 步。三次都不拒绝。
+Touching only at the left endpoint, existing `[08:00, 10:00]` (end `36000000`). Step 1 can return it, but `36000000 > 36000000` is false. Its end does not enter step 2, and its start does not enter step 3. None of the three rejects.
 
-完全在右侧，已有 `[13:00, 14:00]`（start `46800000`，end `50400000`）。第 2 步会返回它，因为 `50400000 >= 43200000`，但 `46800000 < 43200000` 不成立。第 3 步也会返回它，因为 `46800000 > 36000000`，但 `50400000 < 43200000` 不成立。结果是可以预约。
+Entirely to the right, existing `[13:00, 14:00]` (start `46800000`, end `50400000`). Step 2 returns it because `50400000 >= 43200000`, but `46800000 < 43200000` is false. Step 3 also returns it because `46800000 > 36000000`, but `50400000 < 43200000` is false. The result is that the slot can be reserved.
 
-## 5. 新增、删除、查询
+## 5. Create, delete, and list
 
-判定和新增共用 `src/main/resources/lua/check_and_reserve.lua`。Redis 串行执行整段脚本，其他命令不会插在三次查找和写入之间。
+Availability and create share `src/main/resources/lua/check_and_reserve.lua`. Redis runs the whole script serially. Other commands do not land between the three lookups and the writes.
 
-脚本参数：
+Script arguments:
 
 - `KEYS[1]` = `ev:pile:{pileId}:byStart`
 - `KEYS[2]` = `ev:pile:{pileId}:byEnd`
-- `KEYS[3]` = `ev:res:{reservationId}`，只有 `reserve` 传入并写入
-- `ARGV[1]` = `qs` 的十进制毫秒
-- `ARGV[2]` = `qe` 的十进制毫秒
-- `ARGV[3]` = `check` 或 `reserve`
-- `ARGV[4]` = `reservationId`，仅 `reserve`
-- `ARGV[5]` = `pileId`，仅 `reserve`
+- `KEYS[3]` = `ev:res:{reservationId}`, passed and written only for `reserve`
+- `ARGV[1]` = `qs` as decimal milliseconds
+- `ARGV[2]` = `qe` as decimal milliseconds
+- `ARGV[3]` = `check` or `reserve`
+- `ARGV[4]` = `reservationId`, reserve only
+- `ARGV[5]` = `pileId`, reserve only
 
-`qs` 或 `qe` 无法转成数字，或者 `qs >= qe` 时，脚本返回 `-1`，任何键都不写。服务层把 `-1` 转成 HTTP 400。Java 在调用 Redis 之前也会拒绝 `start >= end` 和空的 `pileId`。
+If `qs` or `qe` cannot be converted to a number, or `qs >= qe`, the script returns `-1` and writes no keys. The service turns `-1` into HTTP 400. Java also rejects `start >= end` and an empty `pileId` before it calls Redis.
 
-三次查找的任一步成立，脚本在写命令之前 `return 0`。
+If any of the three lookups holds, the script does `return 0` before any write command.
 
-`ARGV[3] = check` 时只做这三步，不执行 `HSET` / `ZADD`。返回 `1` 表示可以预约，返回 `0` 表示冲突。判定调用只传入 `KEYS[1]` 和 `KEYS[2]`。
+When `ARGV[3] = check`, only these three steps run. There is no `HSET` or `ZADD`. `1` means the slot can be reserved and `0` means a conflict. An availability call passes only `KEYS[1]` and `KEYS[2]`.
 
-`ARGV[3] = reserve` 时先做同一三步。三步都通过之后才写入，顺序固定为先哈希、再两个有序集合：
+When `ARGV[3] = reserve`, the same three steps run first. Writes happen only after all three pass, in a fixed order: the hash first, then the two sorted sets:
 
 ```text
 HSET ev:res:{reservationId} pileId {pileId} start {qs} end {qe}
@@ -187,7 +187,7 @@ ZADD ev:pile:{pileId}:byStart {qs} {reservationId}
 ZADD ev:pile:{pileId}:byEnd {qe} {reservationId}
 ```
 
-然后返回 `1`。冲突时返回 `0`，此时哈希和两个 ZSET 都还没有这次预约。以空桩新增 `[10:00, 12:00]`、新 UUID 为 `<uuid>` 为例，通过判定后的写入是：
+Then it returns `1`. A conflict returns `0`, and at that point neither the hash nor the two ZSETs contain this reservation. Creating `[10:00, 12:00]` on an empty pile, with new UUID `<uuid>`, writes the following after the check passes:
 
 ```text
 HSET ev:res:<uuid> pileId P1 start 36000000 end 43200000
@@ -195,15 +195,15 @@ ZADD ev:pile:P1:byStart 36000000 <uuid>
 ZADD ev:pile:P1:byEnd 43200000 <uuid>
 ```
 
-删除使用 `src/main/resources/lua/delete.lua`，同样整段串行执行。先读哈希里的桩号：
+Delete uses `src/main/resources/lua/delete.lua` and also runs as one serial script. It reads the pile id from the hash first:
 
 ```text
 HGET ev:res:{reservationId} pileId
 ```
 
-字段缺失，或值不等于路径上的 `pileId`，返回 `0`。服务层把它转成 HTTP 404，不执行 `ZREM`，也不 `DEL`。这一步挡住用别的桩的路径删掉这条预约：哈希键不带桩号，若跳过核对就 `DEL`，会留下原桩 ZSET 里的悬空 member。
+If the field is missing, or the value is not the `pileId` on the path, it returns `0`. The service turns that into HTTP 404. It does not `ZREM` and it does not `DEL`. This blocks deleting the reservation through another pile's path: the hash key has no pile id, and a `DEL` that skipped the check would leave a dangling member in the original pile's ZSET.
 
-确认属于这个桩之后：
+After the reservation is confirmed to belong to this pile:
 
 ```text
 ZREM ev:pile:{pileId}:byStart {reservationId}
@@ -211,24 +211,24 @@ ZREM ev:pile:{pileId}:byEnd {reservationId}
 DEL ev:res:{reservationId}
 ```
 
-返回 `1`，HTTP 204，没有响应体。
+It returns `1`. HTTP 204, with no response body.
 
-查询不用 Lua。按开始时间升序读出该桩全部预约：
+List does not use Lua. It reads every reservation on the pile in ascending start order:
 
 ```text
 ZRANGE ev:pile:{pileId}:byStart 0 -1
 HMGET ev:res:{id} pileId start end
 ```
 
-`ZRANGE` 按 score 从小到大返回 member。在两两不冲突、因而 start 互不相同的前提下，这个顺序就是 `start` 升序。某个 id 的哈希已经不在（例如删除刚好发生在 `ZRANGE` 和 `HMGET` 之间）时，这一条跳过，不把缺字段的记录返回给客户端。没有预约时返回空数组。列出全部成员是 O(log n + n)，这是查询接口的代价；判定接口仍然只做三次 `LIMIT 0 1`。
+`ZRANGE` returns members from low score to high score. Under pairwise non-overlapping, and therefore distinct starts, that order is ascending `start`. If the hash for some id is already gone (for example a delete lands between `ZRANGE` and `HMGET`), that item is skipped. A record with missing fields is not returned to the client. No reservations produces an empty array. Listing every member is O(log n + n). That is the cost of the list endpoint. The availability endpoint still does only three `LIMIT 0 1` reads.
 
-## 6. 四个 HTTP 接口
+## 6. The four HTTP endpoints
 
-基址是本机 Spring Boot。请求和响应都是 JSON。时间字段是 JSON 数字（`long` 毫秒），不是字符串，也不是 ISO 日期。连接写在 `src/main/resources/application.yml`：`localhost:6379`，数据库 `0`。
+The base is a local Spring Boot process. Requests and responses are JSON. Time fields are JSON numbers (`long` milliseconds), not strings and not ISO dates. The connection is in `src/main/resources/application.yml`: `localhost:6379`, database `0`.
 
-`400`、`404`、`409` 的响应体是 `{"error": "<原因>"}`。
+The body of `400`, `404`, and `409` is `{"error": "<reason>"}`.
 
-### 6.1 可否预约
+### 6.1 Availability
 
 `POST /api/piles/{pileId}/availability`
 
@@ -236,74 +236,74 @@ HMGET ev:res:{id} pileId start end
 {"start": 36000000, "end": 43200000}
 ```
 
-- `200`：`{"available": true}` 或 `{"available": false}`
-- 缺少 `start` / `end`，请求体不是包含这两个字段的 JSON，`pileId` 为空，或 `start >= end`：`400`
-- 与已有预约冲突只体现在 `available: false`。这个接口不返回 `409`
+- `200`: `{"available": true}` or `{"available": false}`
+- Missing `start` or `end`, a body that is not JSON with those two fields, an empty `pileId`, or `start >= end`: `400`
+- A conflict with an existing reservation appears only as `available: false`. This endpoint does not return `409`
 
-`36000000` 和 `43200000` 对应当天 `00:00` 起算的 `10:00` 和 `12:00`。
+`36000000` and `43200000` are `10:00` and `12:00` counted from `00:00` that day.
 
-这个调用走 Lua 的 `check` 分支，只读，不写入预约。
+This call takes the Lua `check` branch. It is read-only and does not write a reservation.
 
-### 6.2 新增预约
+### 6.2 Create a reservation
 
 `POST /api/piles/{pileId}/reservations`
 
-请求体同样是 `{"start": <long>, "end": <long>}`。
+The body is likewise `{"start": <long>, "end": <long>}`.
 
-- `201`：`{"id": "<uuid>", "pileId": "<pileId>", "start": <long>, "end": <long>}`
-- 与已有预约冲突：`409`，错误信息为「该时段与已有预约冲突」
-- `start >= end`，或缺少时间字段，或 `pileId` 为空：`400`
+- `201`: `{"id": "<uuid>", "pileId": "<pileId>", "start": <long>, "end": <long>}`
+- Conflict with an existing reservation: `409`, with the error `the time slot conflicts with an existing reservation`
+- `start >= end`, a missing time field, or an empty `pileId`: `400`
 
-服务层先生成 UUID，再以 `reserve` 调用同一段 Lua。返回 `0` 映射为 `409`，返回 `1` 映射为 `201`。
+The service generates a UUID first, then calls the same Lua with `reserve`. `0` maps to `409` and `1` maps to `201`.
 
-### 6.3 删除预约
+### 6.3 Delete a reservation
 
 `DELETE /api/piles/{pileId}/reservations/{id}`
 
-- 成功：`204`，没有响应体
-- id 为空、id 不存在，或该预约的哈希 `pileId` 不等于路径上的 `pileId`：`404`，错误信息为「预约不存在或不属于该充电桩」
+- Success: `204`, no response body
+- An empty id, an id that does not exist, or a hash `pileId` that does not equal the `pileId` on the path: `404`, with the error `reservation does not exist or does not belong to this charger`
 
-### 6.4 查询某桩的全部预约
+### 6.4 List every reservation on a pile
 
 `GET /api/piles/{pileId}/reservations`
 
-- `200`：JSON 数组，按 `start` 升序。没有预约时是 `[]`
-- 元素形状与新增成功时相同：`{"id", "pileId", "start", "end"}`
-- `pileId` 为空：`400`
+- `200`: a JSON array in ascending `start` order. No reservations produces `[]`
+- Each element has the same shape as a successful create: `{"id", "pileId", "start", "end"}`
+- An empty `pileId`: `400`
 
-## 7. 不变量与并发
+## 7. Invariants and concurrency
 
-新增成功之后，同一桩上的预约保持两条不变量：
+After a successful create, reservations on the same pile keep two invariants:
 
-1. 两两不冲突。任意两段 `A`、`B` 满足 `A.end <= B.start` 或 `B.end <= A.start`。这和「不存在 `s < qe` 且 `qs < e`」是同一件事。
-2. 正时长。写入的 `start`、`end` 满足 `start < end`。`start >= end` 在写命令之前就被拒绝。
+1. Pairwise non-conflicting. Any two intervals `A` and `B` satisfy `A.end <= B.start` or `B.end <= A.start`. This is the same statement as "there is no `s < qe` and `qs < e`".
+2. Positive duration. The written `start` and `end` satisfy `start < end`. `start >= end` is rejected before any write command.
 
-判定接口的 `check` 不写入，因此不改变不变量。删除只摘掉已经属于该桩的一条，剩下的预约原来两两不冲突，删掉一条之后仍然两两不冲突。
+The availability `check` does not write, so it does not change the invariants. Delete removes only one reservation that already belongs to that pile. The ones that remain were pairwise non-conflicting, and they stay pairwise non-conflicting after one is removed.
 
-并发靠 Lua 的原子性，不靠应用层锁，也不靠判定接口占位。Redis 执行 `check_and_reserve.lua` 时，三次邻居查找和随后的 `HSET`、两次 `ZADD` 是同一段脚本。另一个新增或删除不会插进来，把刚刚判过的空档又写上一条重叠预约。两个并发新增里，后执行的那段脚本会看见先执行的那段已经写入的 ZSET 和哈希，于是在自己的三步判定里返回 `0`。
+Concurrency relies on Lua atomicity, not on an application lock and not on the availability endpoint holding a place. While Redis runs `check_and_reserve.lua`, the three neighbor lookups and the following `HSET` and two `ZADD`s are one script. Another create or delete cannot slip in and write an overlapping reservation into the gap that was just checked. Of two concurrent creates, the script that runs second sees the ZSET and hash already written by the script that ran first, and returns `0` from its own three-step check.
 
-`delete.lua` 也是整段串行：核对 `pileId`、两次 `ZREM`、`DEL` 不会被另一个脚本从中间打断。
+`delete.lua` is also one serial script: the `pileId` check, the two `ZREM`s, and `DEL` are not interrupted in the middle by another script.
 
-查询的 `ZRANGE` 和后续多次 `HMGET` 不是同一个脚本。删除若发生在这两次往返之间，查询跳过已经没有哈希的 id。这只影响这一次列表是否包含刚删掉的记录，不在桩上留下重叠预约。
+List's `ZRANGE` and the later `HMGET`s are not one script. If a delete happens between those round trips, list skips the id whose hash is already gone. That only affects whether this one list contains the record just deleted. It does not leave overlapping reservations on the pile.
 
-## 8. 已知边界
+## 8. Known boundaries
 
-只共享端点可以预约。`[08:00, 10:00]` 与请求 `[10:00, 12:00]` 可以前后相接，`[12:00, 13:00]` 与同一个请求也可以相接。方案把闭区间的端点接触当成空闲，冲突谓词用的是严格不等号。
+Sharing only an endpoint can be reserved. `[08:00, 10:00]` can sit against request `[10:00, 12:00]`, and `[12:00, 13:00]` can sit against the same request. The scheme treats contact at a closed endpoint as free. The conflict predicate uses strict inequalities.
 
-判定接口只读，不预留。`POST .../availability` 返回 `available: true` 只说明当时三次查找都没发现冲突，不会写下哈希或 ZSET。客户端之后再调用新增时，Lua 会重新判定。这段间隔里若有别的新增已经写入，后到的新增得到 `409`。可用性结果不是占位，也不是锁。
+The availability endpoint is read-only and does not hold a place. `POST .../availability` returning `available: true` only means the three lookups found no conflict at that moment. It does not write a hash or a ZSET. When the client later calls create, Lua checks again. If another create has written during that gap, the later create gets `409`. An availability result is not a hold and it is not a lock.
 
-本机说明里记录过：实现当时本机没有 Redis，没有做在线接口联调。仓库里的测试也不连接 Redis。`ConflictCheckerTest` 只跑内存里的三步判定；`RedisLayoutTest` 只核对键名，以及 Lua 文本中命令的出现顺序（先三次查找，冲突返回写在 `HSET` 之前；删除先 `HGET` 再两次 `ZREM` 再 `DEL`）。`application.yml` 指向 `localhost:6379` 数据库 `0`。本文不把「已经对在线 Redis 联调通过」写成已验证事实。
+The local notes recorded that, at the time of that implementation, this machine had no Redis and no live API was exercised against it. Tests in the repository do not connect to Redis either. `ConflictCheckerTest` runs only the in-memory three-step check. `RedisLayoutTest` checks only key names, and the order in which commands appear in the Lua text (the three lookups first, and the conflict return is written before `HSET`; delete does `HGET`, then two `ZREM`s, then `DEL`). `application.yml` points at `localhost:6379` database `0`. This document does not record "already verified against a live Redis" as a checked fact.
 
-另外两件和边界有关、实现里就是这样的事：判定脚本读已有哈希时把 `ev:res:` 和 ZSET 返回的 id 拼起来，这些哈希没有全部列入 `EVAL` 的 `KEYS`，按单机 Redis 使用；新增不在脚本里拒绝已经存在的 UUID，哈希键不冲突依赖 `UUID.randomUUID()`。
+Two further facts about boundaries, as the implementation actually is: when the check script reads an existing hash it concatenates `ev:res:` with the id returned by the ZSET, and those hashes are not all listed in `EVAL`'s `KEYS`, which is the single-node Redis usage; create does not reject an existing UUID inside the script, and hash keys not colliding depends on `UUID.randomUUID()`.
 
-## 9. 对照用的实现位置
+## 9. Implementation locations for comparison
 
-审核时若要核对本文没有另起一套设计，对应关系如下。
+If a review needs to check that this document did not start a second design, the correspondence is:
 
-- 三步判定与写入：`src/main/resources/lua/check_and_reserve.lua`
-- 删除：`src/main/resources/lua/delete.lua`
-- 键名：`src/main/java/com/evcharger/reservation/redis/RedisKeys.java`
-- 调用方式、UUID、查询时跳过缺失哈希：`src/main/java/com/evcharger/reservation/service/ReservationService.java`
-- HTTP 状态码：`src/main/java/com/evcharger/reservation/web/ReservationController.java`、`ApiExceptionHandler.java`
-- 同一套三步的纯 Java：`src/main/java/com/evcharger/reservation/domain/ConflictChecker.java`
-- 证明：`docs/correctness.md`、`EvReserve.lean`
+- Three-step check and writes: `src/main/resources/lua/check_and_reserve.lua`
+- Delete: `src/main/resources/lua/delete.lua`
+- Key names: `src/main/java/com/evcharger/reservation/redis/RedisKeys.java`
+- Call pattern, UUID, and skipping a missing hash on list: `src/main/java/com/evcharger/reservation/service/ReservationService.java`
+- HTTP status codes: `src/main/java/com/evcharger/reservation/web/ReservationController.java` and `ApiExceptionHandler.java`
+- The same three steps in pure Java: `src/main/java/com/evcharger/reservation/domain/ConflictChecker.java`
+- Proof: `docs/correctness.md` and `EvReserve.lean`

@@ -1,116 +1,116 @@
-# 充电桩预约判定的修正与正确性证明
+# Correction and correctness proof for charger reservation checks
 
-时间用整数表示，闭区间 `[s, e]` 满足 `s < e`（正时长）。请求是 `[qs, qe]`，并且 `qs < qe`。
+Times are integers. A closed interval `[s, e]` satisfies `s < e` (positive duration). The request is `[qs, qe]`, and `qs < qe`.
 
-一段已有预约 `I = [s, e]` 与请求冲突，当且仅当
+An existing reservation `I = [s, e]` conflicts with the request if and only if
 
 ```text
-s < qe 且 qs < e
+s < qe and qs < e
 ```
 
-只共享一个端点不算冲突：`e = qs` 或 `s = qe` 时上面两个严格不等号不会同时成立。同一充电桩上的已有预约两两不冲突，也就是任意两段不同的预约 `A`、`B` 满足 `A.e ≤ B.s` 或 `B.e ≤ A.s`。
+Sharing only one endpoint is not a conflict: when `e = qs` or `s = qe`, the two strict inequalities do not both hold. Existing reservations on the same charger are pairwise non-overlapping, meaning any two distinct reservations `A` and `B` satisfy `A.e ≤ B.s` or `B.e ≤ A.s`.
 
-## 修正后的算法
+## The corrected algorithm
 
-在该充电桩的已有预约里做三次邻居查找。
+Three neighbor lookups run over the reservations already stored on that charger.
 
-1. 在 `s ≤ qs` 的预约里取开始时间最大的一段 `L`。若 `L` 存在且 `L.e > qs`，不可预约。
-2. 在 `e ≥ qe` 的预约里取结束时间最小的一段 `R`。若 `R` 存在且 `R.s < qe`，不可预约。
-3. 在 `s > qs` 的预约里取开始时间最小的一段 `M`。若 `M` 存在且 `M.e < qe`，不可预约。
+1. Among reservations with `s ≤ qs`, take the one with the greatest start, `L`. If `L` exists and `L.e > qs`, the slot cannot be reserved.
+2. Among reservations with `e ≥ qe`, take the one with the least end, `R`. If `R` exists and `R.s < qe`, the slot cannot be reserved.
+3. Among reservations with `s > qs`, take the one with the least start, `M`. If `M` exists and `M.e < qe`, the slot cannot be reserved.
 
-三条都不成立，则可以预约。
+If none of the three holds, the slot can be reserved.
 
-第 3 条是唯一新增的判定，用来抓住「请求把某段已有预约整个包在内部」。前两条保持原算法。
+Clause 3 is the only new check. It catches a request that contains some existing reservation entirely. The first two clauses keep the original algorithm.
 
-三次查找都是有序集合上的一次邻居读取。第 1 条和第 3 条按开始时间排序，第 2 条按结束时间排序。
+Each lookup is one neighbor read on a sorted set. Clauses 1 and 3 order by start time. Clause 2 orders by end time.
 
-## 定理
+## Theorem
 
-在「每段预约都满足 `s < e`」和「已有预约两两不冲突」的前提下，上面三条拒绝条件成立，当且仅当存在一段已有预约与请求冲突。
+Assume every reservation satisfies `s < e` and the stored reservations are pairwise non-overlapping. Then the three rejection conditions above hold if and only if some stored reservation conflicts with the request.
 
-因此修正后的算法不会把空闲时段判成占用，也不会把冲突时段判成可预约。
+The corrected algorithm therefore does not mark a free interval as occupied, and it does not mark a conflicting interval as available.
 
-## 旧算法为什么会漏
+## Why the old algorithm missed a case
 
-去掉第 3 条之后，下面这组数据被误判为可预约。
+After clause 3 is removed, the following data is wrongly treated as available.
 
-- 已有 `[10:30, 11:30]`
-- 请求 `[10:00, 12:00]`
+- Existing `[10:30, 11:30]`
+- Request `[10:00, 12:00]`
 
-`10:30 ≤ 10:00` 不成立，第 1 条没有候选。`11:30 ≥ 12:00` 不成立，第 2 条没有候选。两段时间却在 `10:30` 到 `11:30` 上冲突。Lean 文件里的 `oldRejects_misses_contained` 把这个反例固定下来。加上第 3 条后，`M` 就是 `[10:30, 11:30]`，`11:30 < 12:00`，判定为不可预约。
+`10:30 ≤ 10:00` is false, so clause 1 has no candidate. `11:30 ≥ 12:00` is false, so clause 2 has no candidate. The two intervals still conflict from `10:30` to `11:30`. `oldRejects_misses_contained` in the Lean file fixes this counterexample. With clause 3 added, `M` is `[10:30, 11:30]`, `11:30 < 12:00`, and the slot is unavailable.
 
-## 证明
+## Proof
 
-### 引理 1：极值存在
+### Lemma 1: an extreme value exists
 
-对预约条数作归纳。
+Induct on the number of reservations.
 
-设 `n` 是预约条数。若其中至少有一段满足某个可判定的筛选条件（例如 `s ≤ qs`），则筛选后的有限非空集合里存在一段，使给定的整数权重最大。
+Let `n` be the number of reservations. If at least one of them satisfies a decidable filter (for example `s ≤ qs`), then the finite nonempty set left after filtering contains one reservation that maximizes a given integer weight.
 
-- `n = 0` 时集合为空，前提「至少有一段」不成立。
-- 假设条数小于 `n` 时成立。取出一段 `A`，其余部分若筛选后仍非空，由归纳假设得到其余部分的权重最大者 `L`，再比较 `A` 与 `L` 的权重。其余部分若筛选后为空，`A` 就是唯一候选。
+- When `n = 0` the set is empty, so the premise "at least one reservation" is false.
+- Assume the claim holds when the count is less than `n`. Take one reservation `A`. If the rest is still nonempty after filtering, the induction hypothesis gives a maximum-weight `L` in the rest, and then `A` is compared with `L`. If the rest is empty after filtering, `A` is the only candidate.
 
-把权重分别取为 `s`、`-e`、`-s`，就得到三条查找所需的极值：
+Taking the weight to be `s`, `-e`, and `-s` gives the extremes the three lookups need:
 
-- `s ≤ qs` 中开始时间最大的 `L` 存在；
-- `e ≥ qe` 中结束时间最小的 `R` 存在；
-- `s > qs` 中开始时间最小的 `M` 存在。
+- `L`, the greatest start among `s ≤ qs`, exists;
+- `R`, the least end among `e ≥ qe`, exists;
+- `M`, the least start among `s > qs`, exists.
 
-### 引理 2：正时长且两两不冲突时，开始时间互不相同
+### Lemma 2: positive duration and pairwise non-overlapping imply distinct start times
 
-若 `A.s = B.s` 且 `A.s < A.e`、`B.s < B.e`，则 `A.s < B.e` 且 `B.s < A.e`，两段冲突。因此在定理的前提下，不同预约的开始时间不同。结束时间同样互不相同。极值若存在，就是唯一的。
+If `A.s = B.s` and `A.s < A.e`, `B.s < B.e`, then `A.s < B.e` and `B.s < A.e`, so the two intervals conflict. Under the theorem's assumptions, distinct reservations have distinct start times. End times are likewise distinct. An extreme, when it exists, is unique.
 
-### 可靠性：判成不可预约时，确实有冲突
+### Soundness: a rejection really is a conflict
 
-设 `qs < qe`。
+Assume `qs < qe`.
 
-- 第 1 条给出 `L.s ≤ qs < L.e`。由 `L.s ≤ qs < qe` 得 `L.s < qe`。于是 `L` 与请求冲突。
-- 第 2 条给出 `R.s < qe ≤ R.e`。由 `qs < qe ≤ R.e` 得 `qs < R.e`。于是 `R` 与请求冲突。
-- 第 3 条给出 `qs < M.s < M.e < qe`。于是 `M.s < qe` 且 `qs < M.e`，`M` 与请求冲突。
+- Clause 1 gives `L.s ≤ qs < L.e`. From `L.s ≤ qs < qe` we get `L.s < qe`. So `L` conflicts with the request.
+- Clause 2 gives `R.s < qe ≤ R.e`. From `qs < qe ≤ R.e` we get `qs < R.e`. So `R` conflicts with the request.
+- Clause 3 gives `qs < M.s < M.e < qe`. So `M.s < qe` and `qs < M.e`, and `M` conflicts with the request.
 
-这一方向只用到正时长和 `qs < qe`，不需要两两不冲突。
+This direction uses only positive duration and `qs < qe`. It does not use pairwise non-overlapping.
 
-### 完备性：有冲突时，三条里至少有一条成立
+### Completeness: a conflict makes at least one of the three clauses hold
 
-设 `I` 与请求冲突，即 `I.s < qe` 且 `qs < I.e`。按 `I` 相对请求的位置分成三类。
+Let `I` conflict with the request, that is `I.s < qe` and `qs < I.e`. Split on where `I` sits relative to the request.
 
-**情形一：`I.s ≤ qs`。** 由引理 1，开始时间最大的 `L` 存在，并且 `I.s ≤ L.s ≤ qs`。下面说明 `L = I`，从而 `qs < I.e` 让第 1 条成立。
+**Case 1: `I.s ≤ qs`.** By lemma 1, a greatest-start `L` exists, and `I.s ≤ L.s ≤ qs`. The argument below shows `L = I`, so `qs < I.e` makes clause 1 hold.
 
-若 `L ≠ I`，两段不冲突，所以 `I.e ≤ L.s` 或 `L.e ≤ I.s`。
+If `L ≠ I`, the two intervals do not conflict, so `I.e ≤ L.s` or `L.e ≤ I.s`.
 
-- 若 `I.e ≤ L.s`，则 `L.s ≤ qs < I.e ≤ L.s`，矛盾。
-- 若 `L.e ≤ I.s`，再用 `L.s < L.e` 和 `I.s ≤ L.s`，得到 `L.s < L.e ≤ I.s ≤ L.s`，矛盾。
+- If `I.e ≤ L.s`, then `L.s ≤ qs < I.e ≤ L.s`, a contradiction.
+- If `L.e ≤ I.s`, then `L.s < L.e` and `I.s ≤ L.s` give `L.s < L.e ≤ I.s ≤ L.s`, a contradiction.
 
-所以 `L = I`。从左侧伸进请求的预约，以及整段盖住请求的预约，都落在这一情形。
+So `L = I`. A reservation that intrudes from the left, and a reservation that covers the whole request, both fall in this case.
 
-**情形二：`qs < I.s` 且 `I.e ≥ qe`。** 由引理 1，结束时间最小的 `R` 存在，并且 `qe ≤ R.e ≤ I.e`。若 `R ≠ I`：
+**Case 2: `qs < I.s` and `I.e ≥ qe`.** By lemma 1, a least-end `R` exists, and `qe ≤ R.e ≤ I.e`. If `R ≠ I`:
 
-- 若 `R.e ≤ I.s`，则 `qe ≤ R.e ≤ I.s < qe`，矛盾。
-- 若 `I.e ≤ R.s`，再用 `R.s < R.e` 和 `R.e ≤ I.e`，得到 `R.e ≤ I.e ≤ R.s < R.e`，矛盾。
+- If `R.e ≤ I.s`, then `qe ≤ R.e ≤ I.s < qe`, a contradiction.
+- If `I.e ≤ R.s`, then `R.s < R.e` and `R.e ≤ I.e` give `R.e ≤ I.e ≤ R.s < R.e`, a contradiction.
 
-所以 `R = I`，而冲突假设已经给出 `I.s < qe`，第 2 条成立。右端对齐（`I.e = qe`）和右端探出（`I.e > qe`）都落在这一情形。
+So `R = I`. The conflict assumption already gives `I.s < qe`, so clause 2 holds. A right end that aligns (`I.e = qe`) and a right end that overhangs (`I.e > qe`) both fall in this case.
 
-**情形三：`qs < I.s` 且 `I.e < qe`。** 这就是整段被请求包住的情形，前两条的候选集合都不会收录 `I`。由引理 1，开始时间最小的 `M` 存在，并且 `qs < M.s ≤ I.s`。
+**Case 3: `qs < I.s` and `I.e < qe`.** This is the case where the request contains the whole reservation. The candidate sets of the first two clauses do not include `I`. By lemma 1, a least-start `M` exists, and `qs < M.s ≤ I.s`.
 
-- 若 `M = I`，则 `M.e = I.e < qe`，第 3 条成立。
-- 若 `M ≠ I`，不冲突给出 `I.e ≤ M.s` 或 `M.e ≤ I.s`。前者会同 `M.s ≤ I.s < I.e` 推出 `I.s < I.s`，矛盾。因此 `M.e ≤ I.s`。再由 `I.s < I.e < qe` 得到 `M.e < qe`，第 3 条成立。
+- If `M = I`, then `M.e = I.e < qe`, so clause 3 holds.
+- If `M ≠ I`, non-overlapping gives `I.e ≤ M.s` or `M.e ≤ I.s`. The first, together with `M.s ≤ I.s < I.e`, yields `I.s < I.s`, a contradiction. Therefore `M.e ≤ I.s`. Then `I.s < I.e < qe` gives `M.e < qe`, so clause 3 holds.
 
-三类穷尽了 `I.s < qe ∧ qs < I.e` 的所有可能：先看开始时间是否不超过 `qs`，再看结束时间是否达到 `qe`。
+The three cases exhaust `I.s < qe ∧ qs < I.e`: first whether the start is at most `qs`, then whether the end reaches `qe`.
 
-### 具体时间对照
+### Concrete times
 
-请求都是 `[10:00, 12:00]`。
+Every request is `[10:00, 12:00]`.
 
-| 已有预约 | 情形 | 修正后的结果 |
+| Existing reservation | Case | Result after the correction |
 | --- | --- | --- |
-| `[09:00, 10:30]` | 从左侧伸进，`s ≤ qs` | 第 1 条拒绝：`10:30 > 10:00` |
-| `[09:00, 13:00]` | 整段盖住请求，`s ≤ qs` | 第 1 条拒绝：`13:00 > 10:00` |
-| `[10:30, 12:00]` | 右端对齐，`s > qs` 且 `e ≥ qe` | 第 2 条拒绝：`10:30 < 12:00` |
-| `[10:30, 13:00]` | 右端探出，`s > qs` 且 `e ≥ qe` | 第 2 条拒绝：`10:30 < 12:00` |
-| `[10:30, 11:30]` | 被请求包住，`qs < s` 且 `e < qe` | 第 3 条拒绝：`11:30 < 12:00` |
-| `[08:00, 10:00]` | 只在 `10:00` 相接 | 可以预约 |
-| `[13:00, 14:00]` | 完全落在请求右侧 | 可以预约 |
+| `[09:00, 10:30]` | Intrudes from the left, `s ≤ qs` | Clause 1 rejects: `10:30 > 10:00` |
+| `[09:00, 13:00]` | Covers the whole request, `s ≤ qs` | Clause 1 rejects: `13:00 > 10:00` |
+| `[10:30, 12:00]` | Right end aligned, `s > qs` and `e ≥ qe` | Clause 2 rejects: `10:30 < 12:00` |
+| `[10:30, 13:00]` | Right end overhangs, `s > qs` and `e ≥ qe` | Clause 2 rejects: `10:30 < 12:00` |
+| `[10:30, 11:30]` | Contained by the request, `qs < s` and `e < qe` | Clause 3 rejects: `11:30 < 12:00` |
+| `[08:00, 10:00]` | Touches only at `10:00` | Can be reserved |
+| `[13:00, 14:00]` | Lies entirely to the right of the request | Can be reserved |
 
-## 形式化
+## Formalization
 
-机器可检查的证明在项目根目录的 `EvReserve.lean`。主定理是 `rejects_iff_overlap`：`Rejects` 是修正后的三条判定，`SomeOverlap` 是存在冲突预约。旧算法漏掉被包住预约的反例是 `oldRejects_misses_contained`。
+The machine-checked proof is `EvReserve.lean` in the project root. The main theorem is `rejects_iff_overlap`: `Rejects` is the corrected three-clause check, and `SomeOverlap` is the existence of a conflicting reservation. The counterexample where the old algorithm misses a contained reservation is `oldRejects_misses_contained`.

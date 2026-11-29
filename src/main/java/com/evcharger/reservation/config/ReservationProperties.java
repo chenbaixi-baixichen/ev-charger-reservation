@@ -5,13 +5,13 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 @ConfigurationProperties(prefix = "reservation")
 public class ReservationProperties {
 
-  /** 单次预约允许的最长时长，默认 24 小时。 */
+  /** Maximum length of one reservation. Default is 24 hours. */
   private long maxDurationMs = 86_400_000L;
 
-  /** 最多可以提前多久预约，默认 30 天。 */
+  /** How far ahead a reservation may start. Default is 30 days. */
   private long maxLeadMs = 2_592_000_000L;
 
-  /** 允许的时钟偏差。开始时间早于当前时间超过这个值则拒绝。 */
+  /** Allowed clock skew. A start earlier than now by more than this value is rejected. */
   private long clockSkewMs = 60_000L;
 
   public long getMaxDurationMs() {

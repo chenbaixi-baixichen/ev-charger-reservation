@@ -24,13 +24,13 @@ public class ApiExceptionHandler {
 
   @ExceptionHandler({HttpMessageNotReadableException.class, MissingRequestHeaderException.class})
   public ResponseEntity<Map<String, String>> unreadable(Exception ex) {
-    return ResponseEntity.badRequest().body(Map.of("error", "请求体必须是包含整数 start 和 end 的 JSON，并带上要求的请求头"));
+    return ResponseEntity.badRequest().body(Map.of("error", "request body must be JSON containing integer start and end, plus the required headers"));
   }
 
   @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
   public ResponseEntity<Map<String, String>> unsupportedMedia(HttpMediaTypeNotSupportedException ex) {
     return ResponseEntity.status(HttpStatus.UNSUPPORTED_MEDIA_TYPE)
-        .body(Map.of("error", "Content-Type 必须是 application/json"));
+        .body(Map.of("error", "Content-Type must be application/json"));
   }
 
   @ExceptionHandler(ReservationConflictException.class)
@@ -50,13 +50,13 @@ public class ApiExceptionHandler {
 
   @ExceptionHandler(JedisException.class)
   public ResponseEntity<Map<String, String>> redis(JedisException ex) {
-    String message = ex.getMessage() == null ? "Redis 调用失败" : ex.getMessage();
+    String message = ex.getMessage() == null ? "Redis call failed" : ex.getMessage();
     return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", message));
   }
 
   @ExceptionHandler(Exception.class)
   public ResponseEntity<Map<String, String>> fallback(Exception ex) {
     return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-        .body(Map.of("error", "服务器内部错误"));
+        .body(Map.of("error", "internal server error"));
   }
 }

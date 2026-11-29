@@ -1,5 +1,5 @@
-# 单机 Redis 也可以跑。键名带 hash tag，同一桩的键会落在 Cluster 的同一个槽。
-# 建议 maxmemory-policy 使用 noeviction，避免只淘汰掉预约正文而留下索引。
+# A single-node Redis is enough. Key names carry a hash tag, so one pile's keys land in the same Cluster slot.
+# Prefer maxmemory-policy noeviction, so a reservation body is not evicted while its index entries remain.
 redis:
   host: localhost
   port: 6379

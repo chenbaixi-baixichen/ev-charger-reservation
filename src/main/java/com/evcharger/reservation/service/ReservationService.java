@@ -67,18 +67,21 @@ public class ReservationService {
               idempotencyKey));
     } catch (JedisDataException ex) {
       String message = ex.getMessage() == null ? "" : ex.getMessage();
-      if (message.contains("幂等键已用于不同的预约")) {
-        throw new BadRequestException("幂等键已用于不同的预约");
+      if (message.contains("idempotency key was already used for a different reservation")) {
+        throw new BadRequestException("idempotency key was already used for a different reservation");
       }
       throw ex;
+    }
+    if (!(reply instanceof List<?>) && asLong(reply) == 0L) {
+      throw new ReservationConflictException("the time slot conflicts with an existing reservation");
     }
     List<?> row = asList(reply);
     long status = asLong(row.get(0));
     if (status == 0L) {
-      throw new ReservationConflictException("该时段与已有预约冲突");
+      throw new ReservationConflictException("the time slot conflicts with an existing reservation");
     }
     if (status != 1L && status != 2L) {
-      throw new IllegalStateException("预约脚本返回了意外状态: " + status);
+      throw new IllegalStateException("reservation script returned an unexpected status: " + status);
     }
     String storedId = String.valueOf(row.get(1));
     return new Reservation(storedId, pileId, start, end, owner);
@@ -88,23 +91,23 @@ public class ReservationService {
     requirePile(pileId);
     requireToken(owner, "X-Owner");
     if (reservationId == null || reservationId.isBlank()) {
-      throw new ReservationNotFoundException("预约不存在或不属于该充电桩");
+      throw new ReservationNotFoundException("reservation does not exist or does not belong to this charger");
     }
     long status = asLong(eval(deleteScript, () -> deleteSha, sha -> deleteSha = sha,
         List.of(RedisKeys.byStart(pileId), RedisKeys.byEnd(pileId), RedisKeys.bookings(pileId)),
         List.of(reservationId, owner)));
     if (status == -2L) {
-      throw new ForbiddenException("只能删除自己的预约");
+      throw new ForbiddenException("you can delete only your own reservation");
     }
     if (status != 1L) {
-      throw new ReservationNotFoundException("预约不存在或不属于该充电桩");
+      throw new ReservationNotFoundException("reservation does not exist or does not belong to this charger");
     }
   }
 
   public List<Reservation> list(String pileId, int offset, int limit) {
     requirePile(pileId);
     if (offset < 0 || limit < 1 || limit > MAX_PAGE) {
-      throw new BadRequestException("offset 不能为负，limit 必须在 1 到 " + MAX_PAGE + " 之间");
+      throw new BadRequestException("offset must not be negative, and limit must be between 1 and " + MAX_PAGE);
     }
     Object reply = eval(listScript, () -> listSha, sha -> listSha = sha,
         List.of(RedisKeys.byStart(pileId), RedisKeys.byEnd(pileId), RedisKeys.bookings(pileId)),
@@ -151,32 +154,32 @@ public class ReservationService {
 
   private void requireRange(long start, long end) {
     if (start < 0 || end < 0 || start > MAX_SAFE_MILLIS || end > MAX_SAFE_MILLIS) {
-      throw new BadRequestException("时间戳必须在 0 到 2^53-1 之间");
+      throw new BadRequestException("timestamps must be between 0 and 2^53-1");
     }
     if (start >= end) {
-      throw new BadRequestException("start 必须小于 end");
+      throw new BadRequestException("start must be less than end");
     }
     if (end - start > properties.getMaxDurationMs()) {
-      throw new BadRequestException("预约时长超过上限");
+      throw new BadRequestException("reservation duration exceeds the limit");
     }
     long now = clock.millis();
     if (start < now - properties.getClockSkewMs()) {
-      throw new BadRequestException("不能预约已经过去的时间");
+      throw new BadRequestException("cannot reserve a time that has already passed");
     }
     if (start > now + properties.getMaxLeadMs()) {
-      throw new BadRequestException("超出可提前预约的范围");
+      throw new BadRequestException("start is outside the advance booking window");
     }
   }
 
   private static void requirePile(String pileId) {
     if (pileId == null || !PILE_ID.matcher(pileId).matches()) {
-      throw new BadRequestException("pileId 只能包含字母、数字、下划线和连字符，长度 1 到 64");
+      throw new BadRequestException("pileId may contain only letters, digits, underscores, and hyphens, length 1 to 64");
     }
   }
 
   private static void requireToken(String value, String name) {
     if (value == null || !CALLER_TOKEN.matcher(value).matches()) {
-      throw new BadRequestException(name + " 只能包含字母、数字和 . _ @ -，长度 1 到 64");
+      throw new BadRequestException(name + " may contain only letters, digits, and . _ @ -, length 1 to 64");
     }
   }
 
@@ -184,7 +187,7 @@ public class ReservationService {
     int first = body.indexOf('|');
     int second = body.indexOf('|', first + 1);
     if (first < 0 || second < 0) {
-      throw new IllegalStateException("预约正文无法解析: " + id);
+      throw new IllegalStateException("reservation body cannot be parsed: " + id);
     }
     return new Reservation(
         id,
@@ -198,7 +201,7 @@ public class ReservationService {
     if (reply instanceof List<?> list) {
       return list;
     }
-    throw new IllegalStateException("Redis 脚本返回了无法识别的结果: " + reply);
+    throw new IllegalStateException("Redis script returned an unrecognized result: " + reply);
   }
 
   private static long asLong(Object reply) {
@@ -208,6 +211,6 @@ public class ReservationService {
     if (reply instanceof Integer number) {
       return number.longValue();
     }
-    throw new IllegalStateException("Redis 脚本返回了无法识别的结果: " + reply);
+    throw new IllegalStateException("Redis script returned an unrecognized result: " + reply);
   }
 }
